@@ -1,0 +1,439 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"owl-agent/internal/acp"
+	"owl-agent/internal/backend"
+	"owl-agent/internal/backend/antigravity"
+	"owl-agent/internal/backend/claude"
+	"owl-agent/internal/config"
+	"owl-agent/internal/debuglog"
+	"owl-agent/internal/detect"
+	"owl-agent/internal/knowledge"
+	"owl-agent/internal/tui"
+)
+
+const version = "0.1.0"
+const minAgyVersion = "1.5.25"
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+type cliOptions struct {
+	tool       string
+	agyPath    string
+	claudePath string
+	debug      bool
+	session    string
+	resume     string
+	version    bool
+	noColor    bool
+	plain      bool
+	cwd        string
+	addDirs    stringSliceFlag
+	model      string
+	agent      string
+	mode       string
+	rulesDir   string
+	sandbox    bool
+}
+
+func main() {
+	if err := backend.EnableSubreaper(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: subreaper init: %v\n", err)
+	}
+
+	var opts cliOptions
+	flag.StringVar(&opts.tool, "tool", "", "Preferred AI CLI backend (claude|agy|antigravity)")
+	flag.StringVar(&opts.agyPath, "agy-path", "", "Path to agy binary")
+	flag.StringVar(&opts.claudePath, "claude-path", "", "Path to claude binary")
+	flag.BoolVar(&opts.debug, "debug", false, "Write JSON-RPC debug traffic to ~/.local/state/owl/")
+	flag.StringVar(&opts.session, "session", "", "Resume/load an existing session ID on startup")
+	flag.StringVar(&opts.resume, "resume", "", "Alias for --session")
+	flag.BoolVar(&opts.version, "version", false, "Print version and exit")
+	flag.BoolVar(&opts.noColor, "no-color", false, "Disable terminal colors")
+	flag.BoolVar(&opts.plain, "plain", false, "Run a single prompt in plain non-TUI mode")
+	flag.StringVar(&opts.cwd, "cwd", "", "Working directory for the session")
+	flag.Var(&opts.addDirs, "add-dir", "Add an additional workspace directory (repeatable)")
+	flag.StringVar(&opts.model, "model", "", "Initial model ID")
+	flag.StringVar(&opts.agent, "agent", "", "Agent name passed to agy acp")
+	flag.StringVar(&opts.mode, "mode", "", "Initial execution mode (default|accept-edits|auto|plan)")
+	flag.StringVar(&opts.rulesDir, "rules-dir", "", "Directory containing all-md AI rule/skill markdown files")
+	flag.BoolVar(&opts.sandbox, "sandbox", false, "Run agy acp with --sandbox")
+	flag.Parse()
+
+	if opts.version {
+		fmt.Printf("owl-agent %s\n", version)
+		return
+	}
+	if opts.session == "" && opts.resume != "" {
+		opts.session = opts.resume
+	}
+
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+
+	cwd := opts.cwd
+	if cwd == "" {
+		cwd, err = os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "getwd: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		cwd, err = filepath.Abs(cwd)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "resolve cwd: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	logger, err := debuglog.New(opts.debug)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "debug log: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = logger.Close() }()
+
+	if opts.plain {
+		agyPath, err := config.ResolveAgyPath(opts.agyPath, cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		promptText, err := readPlainPrompt(flag.Args())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(2)
+		}
+		if err := runPlain(opts, cfg, agyPath, cwd, promptText, logger); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := runTUI(opts, cfg, cwd, logger); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runTUI(opts cliOptions, cfg config.Config, cwd string, logger *debuglog.Logger) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	initialSID := opts.session
+	factory := func(fctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error) {
+		switch config.NormalizeToolID(toolID) {
+		case "antigravity":
+			agyPath, err := config.ResolveAgyPath(opts.agyPath, cfg)
+			if err != nil {
+				return nil, backend.SessionState{}, "", err
+			}
+			adapter := antigravity.New()
+			err = adapter.Start(fctx, backend.StartOptions{
+				BinPath: agyPath,
+				Agent:   opts.agent,
+				Mode:    backend.Mode(opts.mode),
+				Sandbox: opts.sandbox,
+				AddDirs: opts.addDirs,
+				Logger:  logger,
+			})
+			if err != nil {
+				return nil, backend.SessionState{}, "", err
+			}
+			warn := checkAgyVersionWarning(adapter.Version(), minAgyVersion)
+			var st backend.SessionState
+			if initialSID != "" {
+				sid := initialSID
+				initialSID = ""
+				st, err = adapter.ResumeSession(fctx, backend.SessionID(sid), cwd)
+			} else {
+				st, err = adapter.NewSession(fctx, backend.SessionOptions{
+					CWD:   cwd,
+					Model: opts.model,
+					Mode:  backend.Mode(opts.mode),
+				})
+			}
+			if err != nil {
+				_ = adapter.Close()
+				return nil, backend.SessionState{}, warn, err
+			}
+			return adapter, st, warn, nil
+		case "claude":
+			claudePath, err := config.ResolveClaudePath(opts.claudePath, cfg)
+			if err != nil {
+				return nil, backend.SessionState{}, "", err
+			}
+			adapter := claude.New()
+			err = adapter.Start(fctx, backend.StartOptions{
+				BinPath: claudePath,
+				Agent:   opts.agent,
+				Mode:    backend.Mode(opts.mode),
+				Sandbox: opts.sandbox,
+				AddDirs: opts.addDirs,
+				Logger:  logger,
+			})
+			if err != nil {
+				return nil, backend.SessionState{}, "", err
+			}
+			var st backend.SessionState
+			if initialSID != "" {
+				sid := initialSID
+				initialSID = ""
+				st, err = adapter.ResumeSession(fctx, backend.SessionID(sid), cwd)
+			} else {
+				st, err = adapter.NewSession(fctx, backend.SessionOptions{
+					CWD:   cwd,
+					Model: opts.model,
+					Mode:  backend.Mode(opts.mode),
+				})
+			}
+			if err != nil {
+				_ = adapter.Close()
+				return nil, backend.SessionState{}, "", err
+			}
+			return adapter, st, "", nil
+		default:
+			return nil, backend.SessionState{}, "", fmt.Errorf("AI tool tidak dikenal: %s", toolID)
+		}
+	}
+
+	return tui.Run(ctx, tui.RunConfig{
+		InitialSessionID: opts.session,
+		InitialModel:     opts.model,
+		InitialMode:      opts.mode,
+		PreferredTool:    config.ResolveTool(opts.tool, cfg),
+		RulesDir:         config.ResolveRulesDir(opts.rulesDir, cfg),
+		Version:          version,
+		CWD:              cwd,
+		Config:           cfg,
+		NoColor:          opts.noColor,
+		DebugPath:        logger.Path(),
+		DetectFn: func(dctx context.Context) []detect.ToolStatus {
+			return detect.DetectAll(dctx, cfg, opts.agyPath, opts.claudePath)
+		},
+		BackendFactory: factory,
+	})
+}
+
+func readPlainPrompt(args []string) (string, error) {
+	if len(args) > 0 {
+		return strings.Join(args, " "), nil
+	}
+	stat, err := os.Stdin.Stat()
+	if err == nil && (stat.Mode()&os.ModeCharDevice) == 0 {
+		b, rerr := io.ReadAll(os.Stdin)
+		if rerr != nil {
+			return "", fmt.Errorf("read stdin prompt: %w", rerr)
+		}
+		txt := strings.TrimSpace(string(b))
+		if txt != "" {
+			return txt, nil
+		}
+	}
+	return "", fmt.Errorf("usage: owl --plain [flags] <prompt>")
+}
+
+func runPlain(opts cliOptions, cfg config.Config, agyPath, cwd, promptText string, logger *debuglog.Logger) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := acp.NewClient()
+	startOpts := acp.StartOptions{
+		AgyPath: agyPath,
+		Agent:   opts.agent,
+		Mode:    opts.mode,
+		Sandbox: opts.sandbox,
+		AddDirs: opts.addDirs,
+		Logger:  logger,
+	}
+	if err := client.Start(ctx, startOpts); err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+
+	initCtx, initCancel := context.WithTimeout(ctx, 30*time.Second)
+	initRes, err := client.Initialize(initCtx)
+	initCancel()
+	if err != nil {
+		return fmt.Errorf("initialize: %w", err)
+	}
+	if warn := checkAgyVersionWarning(initRes.AgentInfo.Version, minAgyVersion); warn != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
+	}
+
+	sessCtx, sessCancel := context.WithTimeout(ctx, 30*time.Second)
+	var sessRes *acp.SessionNewResult
+	if opts.session != "" {
+		sessRes, err = client.LoadSession(sessCtx, opts.session, cwd)
+	} else {
+		sessRes, err = client.NewSession(sessCtx, cwd)
+	}
+	sessCancel()
+	if err != nil {
+		return fmt.Errorf("session init: %w", err)
+	}
+
+	if opts.model != "" {
+		mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := client.SetConfigOption(mCtx, sessRes.SessionID, "model", opts.model)
+		mCancel()
+		if err != nil {
+			return fmt.Errorf("set model %q: %w", opts.model, err)
+		}
+	}
+	if opts.mode != "" {
+		mCtx, mCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := client.SetConfigOption(mCtx, sessRes.SessionID, "mode", opts.mode)
+		mCancel()
+		if err != nil {
+			return fmt.Errorf("set mode %q: %w", opts.mode, err)
+		}
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		for range sigCh {
+			_ = client.Cancel(sessRes.SessionID)
+			cancel()
+		}
+	}()
+
+	kb := knowledge.Load(cwd, config.ResolveRulesDir(opts.rulesDir, cfg))
+	kb = kb.FilterActive(cfg.General.AllMDMode, cfg.General.AllMDSelected)
+	finalPrompt := backend.FormatPromptText(kb.PromptBlock(), promptText)
+
+	promptDone := make(chan error, 1)
+	go func() {
+		_, err := client.Prompt(ctx, sessRes.SessionID, finalPrompt)
+		promptDone <- err
+	}()
+
+	ttyReader := openTTYReader()
+	for {
+		select {
+		case ev := <-client.Events():
+			switch e := ev.(type) {
+			case acp.ChunkEvent:
+				if !e.IsUser {
+					fmt.Print(e.Text)
+				}
+			case acp.ToolCallEvent:
+				fmt.Fprintf(os.Stderr, "\n[tool %s: %s]\n", e.Name, e.Title)
+			case acp.PermissionEvent:
+				if err := handlePlainPermission(client, ttyReader, e); err != nil {
+					return err
+				}
+			case acp.ProcessErrEvent:
+				fmt.Fprintf(os.Stderr, "\n[acp error: %v]\n", e.Err)
+			case acp.PromptDoneEvent:
+				fmt.Println()
+				if e.Err != nil {
+					return e.Err
+				}
+				return <-promptDone
+			}
+		case err := <-promptDone:
+			fmt.Println()
+			return err
+		}
+	}
+}
+
+func openTTYReader() *bufio.Reader {
+	if tty, err := os.Open("/dev/tty"); err == nil {
+		return bufio.NewReader(tty)
+	}
+	return bufio.NewReader(os.Stdin)
+}
+
+func handlePlainPermission(client *acp.Client, br *bufio.Reader, e acp.PermissionEvent) error {
+	fmt.Fprintf(os.Stderr, "\nPermission requested for tool %q (%s)\n%s\n", e.ToolName, e.Title, e.Args)
+	for i, opt := range e.Options {
+		fmt.Fprintf(os.Stderr, "  [%d] %s (%s)\n", i+1, opt.Name, opt.Kind)
+	}
+	fmt.Fprintf(os.Stderr, "Choose [1-%d] or 'c' to cancel: ", len(e.Options))
+	line, err := br.ReadString('\n')
+	if err != nil {
+		_ = client.Cancel(e.SessionID)
+		return err
+	}
+	ans := strings.TrimSpace(strings.ToLower(line))
+	if ans == "c" || ans == "cancel" || ans == "" {
+		return client.Cancel(e.SessionID)
+	}
+	if idx, err := strconv.Atoi(ans); err == nil && idx >= 1 && idx <= len(e.Options) {
+		return client.RespondPermissionSelected(e.RequestID, e.Options[idx-1].OptionID)
+	}
+	// Accept y/n shorthand when options are standard allow/deny.
+	if ans == "y" || ans == "yes" {
+		for _, opt := range e.Options {
+			if strings.HasPrefix(opt.Kind, "allow") {
+				return client.RespondPermissionSelected(e.RequestID, opt.OptionID)
+			}
+		}
+	}
+	if ans == "n" || ans == "no" {
+		for _, opt := range e.Options {
+			if strings.HasPrefix(opt.Kind, "reject") {
+				return client.RespondPermissionSelected(e.RequestID, opt.OptionID)
+			}
+		}
+	}
+	return client.RespondPermissionCancelled(e.RequestID)
+}
+
+func checkAgyVersionWarning(actual, min string) string {
+	if actual == "" {
+		return "agy acp did not report a version"
+	}
+	if compareSemver(actual, min) < 0 {
+		return fmt.Sprintf("agy version %s is older than tested minimum %s", actual, min)
+	}
+	return ""
+}
+
+func compareSemver(a, b string) int {
+	pa := strings.Split(strings.TrimPrefix(a, "v"), ".")
+	pb := strings.Split(strings.TrimPrefix(b, "v"), ".")
+	for i := 0; i < 3; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+	}
+	return 0
+}

@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"4c291032-7aed-4746-b9bb-870f7b923ae3","update":{"sessionUpdate":"session_info_update","title":"System Test Confirmation"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"4c291032-7aed-4746-b9bb-870f7b923ae3","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CAPTURE_OK"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"4c291032-7aed-4746-b9bb-870f7b923ae3","update":{"sessionUpdate":"usage_update","used":10878,"size":1048576}}}
+{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":10871,"outputTokens":7,"cachedReadTokens":0,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":10878}},"id":5}

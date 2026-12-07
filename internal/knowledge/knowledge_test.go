@@ -1,0 +1,191 @@
+package knowledge
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadFromDirsEmptyAndFilters(t *testing.T) {
+	dir := t.TempDir()
+	// Empty dir -> empty hash & prompt
+	b := LoadFromDirs([]string{dir})
+	if b.Hash != "" || b.PromptBlock() != "" || len(b.Docs) != 0 {
+		t.Fatalf("expected empty bundle for empty dir, got %+v", b)
+	}
+
+	// Write README.md, hidden file, non-md file, and valid .md files out of order
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Readme\nignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".secret.md"), []byte("# Secret\nignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("ignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".hidden"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".hidden", "x.md"), []byte("# Hidden"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "02-second.md"), []byte("# Second Rule\nSecond body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "01-first.md"), []byte("# First Rule\nFirst body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b = LoadFromDirs([]string{dir})
+	if len(b.Docs) != 2 {
+		t.Fatalf("expected 2 docs, got %d: %+v", len(b.Docs), b.Docs)
+	}
+	if b.Docs[0].RelPath != "01-first.md" || b.Docs[1].RelPath != "02-second.md" {
+		t.Fatalf("unexpected doc ordering: %+v", b.Docs)
+	}
+	if b.Docs[0].Title != "First Rule" {
+		t.Fatalf("expected extracted title 'First Rule', got %q", b.Docs[0].Title)
+	}
+	if b.Hash == "" {
+		t.Fatal("expected non-empty hash")
+	}
+	pb := b.PromptBlock()
+	if !strings.Contains(pb, "<owl_knowledge_rules>") || !strings.Contains(pb, `name="01-first.md"`) || !strings.Contains(pb, "Second body") {
+		t.Fatalf("unexpected prompt block:\n%s", pb)
+	}
+}
+
+func TestLoadFromDirsOverrideAndHashChange(t *testing.T) {
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir1, "01-rule.md"), []byte("# Rule\nFrom dir1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir1, "02-only1.md"), []byte("# Only1\nOne"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "01-rule.md"), []byte("# Rule\nFrom dir2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := LoadFromDirs([]string{dir1, dir2})
+	if len(b1.Docs) != 2 {
+		t.Fatalf("expected 2 merged docs, got %d", len(b1.Docs))
+	}
+	if b1.Docs[0].Content != "# Rule\nFrom dir2" {
+		t.Fatalf("expected dir2 to override dir1, got %q", b1.Docs[0].Content)
+	}
+
+	// Editing a file changes the hash
+	if err := os.WriteFile(filepath.Join(dir2, "01-rule.md"), []byte("# Rule\nFrom dir2 edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b2 := LoadFromDirs([]string{dir1, dir2})
+	if b2.Hash == b1.Hash {
+		t.Fatalf("expected hash to change after content edit")
+	}
+
+	// Adding a file changes the hash
+	if err := os.WriteFile(filepath.Join(dir2, "03-extra.md"), []byte("# Extra\nAdded"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b3 := LoadFromDirs([]string{dir1, dir2})
+	if b3.Hash == b2.Hash || len(b3.Docs) != 3 {
+		t.Fatalf("expected hash to change and 3 docs after file add, got %d", len(b3.Docs))
+	}
+}
+
+func TestLoadFromDirsTruncationWarning(t *testing.T) {
+	dir := t.TempDir()
+	big := strings.Repeat("a", MaxFileBytes+512)
+	if err := os.WriteFile(filepath.Join(dir, "01-big.md"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := LoadFromDirs([]string{dir})
+	if len(b.Docs) != 1 || !b.Docs[0].Truncated || len(b.Warnings) == 0 {
+		t.Fatalf("expected truncated doc and warning, got docs=%+v warnings=%+v", b.Docs, b.Warnings)
+	}
+	if b.Docs[0].Bytes > MaxFileBytes {
+		t.Fatalf("expected bytes <= %d, got %d", MaxFileBytes, b.Docs[0].Bytes)
+	}
+}
+
+func TestDiscoverDirsDeduplication(t *testing.T) {
+	ws := t.TempDir()
+	allMd := filepath.Join(ws, "all-md")
+	if err := os.MkdirAll(allMd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	dirs := DiscoverDirs(ws, allMd)
+	count := 0
+	for _, d := range dirs {
+		if strings.HasSuffix(d, "/all-md") && strings.Contains(d, ws) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected deduplicated workspace all-md once, got %d in %+v", count, dirs)
+	}
+}
+
+func TestFilterActiveImportAndDelete(t *testing.T) {
+	ws := t.TempDir()
+	target := filepath.Join(ws, "all-md")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "01-a.md"), []byte("# Rule A\nBody A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "02-b.md"), []byte("# Rule B\nBody B"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	all := LoadFromDirs([]string{target})
+	if len(all.Docs) != 2 {
+		t.Fatalf("expected 2 docs, got %d", len(all.Docs))
+	}
+
+	off := all.FilterActive(ModeOff, nil)
+	if len(off.Docs) != 0 || off.Hash != "" || off.PromptBlock() != "" {
+		t.Fatalf("expected empty active bundle for ModeOff, got %+v", off)
+	}
+
+	sel := all.FilterActive(ModeSelected, []string{"02-b.md"})
+	if len(sel.Docs) != 1 || sel.Docs[0].RelPath != "02-b.md" || sel.Hash == "" || sel.Hash == all.Hash {
+		t.Fatalf("unexpected ModeSelected bundle: %+v", sel)
+	}
+
+	// Import external .md with surrounding quotes
+	extDir := t.TempDir()
+	extFile := filepath.Join(extDir, "03-custom.md")
+	if err := os.WriteFile(extFile, []byte("# Custom Skill\nFollow this."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := ImportFile(`"`+extFile+`"`, ws, target)
+	if err != nil {
+		t.Fatalf("ImportFile failed: %v", err)
+	}
+	if doc.RelPath != "03-custom.md" || doc.Title != "Custom Skill" {
+		t.Fatalf("unexpected imported doc: %+v", doc)
+	}
+	if _, err := ImportFile(filepath.Join(target, "03-custom.md"), ws, target); err == nil {
+		t.Fatal("expected error importing file already inside targetDir")
+	}
+
+	// Delete traversal guard
+	if err := DeleteFile(Doc{FullPath: extFile, SourceDir: target}); err == nil {
+		t.Fatal("expected DeleteFile to block file outside SourceDir")
+	}
+	if err := DeleteFile(doc); err != nil {
+		t.Fatalf("DeleteFile failed: %v", err)
+	}
+	if _, err := os.Stat(doc.FullPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted file to be removed")
+	}
+}

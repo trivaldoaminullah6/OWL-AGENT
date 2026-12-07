@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"perm_req_1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls -la"},"tool_use_id":"toolu_02","decision_reason":"Command execution requires approval"}}
+{"type":"control_request","request_id":"plan_req_1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Edit main.go\n2. Run go test"},"tool_use_id":"toolu_03"}}

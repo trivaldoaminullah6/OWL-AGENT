@@ -1,0 +1,41 @@
+{
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_init",
+    "response": {
+      "claude_code_version": "2.1.327",
+      "current_permission_mode": "default",
+      "commands": [
+        {"name": "plan", "description": "Enter plan mode", "argumentHint": "", "builtin": true},
+        {"name": "compact", "description": "Compact conversation history", "argumentHint": "", "builtin": true}
+      ],
+      "models": [
+        {
+          "value": "default",
+          "resolvedModel": "claude-sonnet-5",
+          "displayName": "Default (recommended)",
+          "description": "Use the default model",
+          "supportsEffort": true,
+          "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+        },
+        {
+          "value": "sonnet",
+          "resolvedModel": "claude-sonnet-5",
+          "displayName": "Sonnet 5",
+          "description": "Balanced model",
+          "supportsEffort": true,
+          "supportedEffortLevels": ["low", "medium", "high", "xhigh"]
+        },
+        {
+          "value": "opus",
+          "resolvedModel": "claude-opus-5",
+          "displayName": "Opus 5",
+          "description": "Deep reasoning model",
+          "supportsEffort": true,
+          "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+        }
+      ]
+    }
+  }
+}
