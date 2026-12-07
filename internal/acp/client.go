@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"owl-agent/internal/backend"
 	"owl-agent/internal/debuglog"
 )
 
@@ -159,12 +160,15 @@ func (c *Client) emit(ev Event) {
 func (c *Client) readStderrLoop(r io.Reader) {
 	br := bufio.NewReaderSize(r, 16*1024)
 	for {
-		line, err := br.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
+		line, err := backend.ReadLimitedLine(br, 1<<20)
+		trimmed := strings.TrimRight(string(line), "\r\n")
 		if trimmed != "" && c.log != nil {
 			c.log.Log("STDERR", trimmed)
 		}
 		if err != nil {
+			if errors.Is(err, backend.ErrLineTooLong) {
+				continue
+			}
 			return
 		}
 	}

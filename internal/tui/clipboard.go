@@ -3,7 +3,6 @@ package tui
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,9 +14,11 @@ import (
 const maxImageBytes = 10 * 1024 * 1024
 
 // AttachedImage stores an image pasted from clipboard or dropped as a file path.
+// Raw bytes are kept until prompt submission and encoded lazily to Base64 at send time.
 type AttachedImage struct {
 	Label      string
 	MimeType   string
+	RawData    []byte
 	Base64Data string
 	SizeBytes  int
 }
@@ -206,10 +207,10 @@ func encodeImageBytes(label, mime string, raw []byte) (*AttachedImage, error) {
 		return nil, fmt.Errorf("image exceeds 10MB limit (%d bytes)", len(raw))
 	}
 	return &AttachedImage{
-		Label:      label,
-		MimeType:   mime,
-		Base64Data: base64.StdEncoding.EncodeToString(raw),
-		SizeBytes:  len(raw),
+		Label:     label,
+		MimeType:  mime,
+		RawData:   raw,
+		SizeBytes: len(raw),
 	}, nil
 }
 

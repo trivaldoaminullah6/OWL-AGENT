@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,6 +53,7 @@ type cliOptions struct {
 	agent      string
 	mode       string
 	rulesDir   string
+	noMemory   bool
 	sandbox    bool
 }
 
@@ -76,13 +78,19 @@ func main() {
 	flag.StringVar(&opts.agent, "agent", "", "Agent name passed to agy acp")
 	flag.StringVar(&opts.mode, "mode", "", "Initial execution mode (default|accept-edits|auto|plan)")
 	flag.StringVar(&opts.rulesDir, "rules-dir", "", "Directory containing all-md AI rule/skill markdown files")
+	flag.BoolVar(&opts.noMemory, "no-memory", false, "Disable cross-tool switch memory for this session")
 	flag.BoolVar(&opts.sandbox, "sandbox", false, "Run agy acp with --sandbox")
+	registerDebugFlags()
 	flag.Parse()
 
 	if opts.version {
 		fmt.Printf("owl-agent %s\n", version)
 		return
 	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(128 << 20)
+	}
+	startDebugServices()
 	if opts.session == "" && opts.resume != "" {
 		opts.session = opts.resume
 	}
@@ -143,81 +151,95 @@ func runTUI(opts cliOptions, cfg config.Config, cwd string, logger *debuglog.Log
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	memCfg := cfg.EffectiveMemoryConfig()
+	if opts.noMemory {
+		memCfg.Enabled = false
+	}
+
 	initialSID := opts.session
-	factory := func(fctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error) {
-		switch config.NormalizeToolID(toolID) {
+	switchFactory := func(fctx context.Context, toolID string, resumeID backend.SessionID, silent bool) (backend.Backend, backend.SessionState, bool, string, error) {
+		norm := config.NormalizeToolID(toolID)
+		var adapter backend.Backend
+		var binPath, warn string
+		switch norm {
 		case "antigravity":
-			agyPath, err := config.ResolveAgyPath(opts.agyPath, cfg)
+			p, err := config.ResolveAgyPath(opts.agyPath, cfg)
 			if err != nil {
-				return nil, backend.SessionState{}, "", err
+				return nil, backend.SessionState{}, false, "", err
 			}
-			adapter := antigravity.New()
-			err = adapter.Start(fctx, backend.StartOptions{
-				BinPath: agyPath,
-				Agent:   opts.agent,
-				Mode:    backend.Mode(opts.mode),
-				Sandbox: opts.sandbox,
-				AddDirs: opts.addDirs,
-				Logger:  logger,
-			})
-			if err != nil {
-				return nil, backend.SessionState{}, "", err
-			}
-			warn := checkAgyVersionWarning(adapter.Version(), minAgyVersion)
-			var st backend.SessionState
-			if initialSID != "" {
-				sid := initialSID
-				initialSID = ""
-				st, err = adapter.ResumeSession(fctx, backend.SessionID(sid), cwd)
-			} else {
-				st, err = adapter.NewSession(fctx, backend.SessionOptions{
-					CWD:   cwd,
-					Model: opts.model,
-					Mode:  backend.Mode(opts.mode),
-				})
-			}
-			if err != nil {
-				_ = adapter.Close()
-				return nil, backend.SessionState{}, warn, err
-			}
-			return adapter, st, warn, nil
+			binPath = p
+			adapter = antigravity.New()
 		case "claude":
-			claudePath, err := config.ResolveClaudePath(opts.claudePath, cfg)
+			p, err := config.ResolveClaudePath(opts.claudePath, cfg)
 			if err != nil {
-				return nil, backend.SessionState{}, "", err
+				return nil, backend.SessionState{}, false, "", err
 			}
-			adapter := claude.New()
-			err = adapter.Start(fctx, backend.StartOptions{
-				BinPath: claudePath,
-				Agent:   opts.agent,
-				Mode:    backend.Mode(opts.mode),
-				Sandbox: opts.sandbox,
-				AddDirs: opts.addDirs,
-				Logger:  logger,
-			})
-			if err != nil {
-				return nil, backend.SessionState{}, "", err
-			}
-			var st backend.SessionState
-			if initialSID != "" {
-				sid := initialSID
-				initialSID = ""
-				st, err = adapter.ResumeSession(fctx, backend.SessionID(sid), cwd)
+			binPath = p
+			adapter = claude.New()
+		default:
+			return nil, backend.SessionState{}, false, "", fmt.Errorf("AI tool tidak dikenal: %s", toolID)
+		}
+
+		err := adapter.Start(fctx, backend.StartOptions{
+			BinPath: binPath,
+			Agent:   opts.agent,
+			Mode:    backend.Mode(opts.mode),
+			Sandbox: opts.sandbox,
+			AddDirs: opts.addDirs,
+			Logger:  logger,
+		})
+		if err != nil {
+			return nil, backend.SessionState{}, false, "", err
+		}
+		if norm == "antigravity" {
+			warn = checkAgyVersionWarning(adapter.Version(), minAgyVersion)
+		}
+
+		var st backend.SessionState
+		var resumed bool
+		if initialSID != "" {
+			sid := initialSID
+			initialSID = ""
+			st, err = adapter.ResumeSession(fctx, backend.SessionID(sid), cwd)
+			resumed = err == nil
+		} else if resumeID != "" && memCfg.ResumeNative {
+			if silent {
+				if sr, ok := adapter.(backend.SilentResumer); ok {
+					st, err = sr.SilentResumeSession(fctx, resumeID, cwd)
+					resumed = err == nil
+				} else {
+					err = backend.ErrUnsupported
+				}
 			} else {
+				st, err = adapter.ResumeSession(fctx, resumeID, cwd)
+				resumed = err == nil
+			}
+			// Fallback cleanly to a fresh session if native resume fails.
+			if err != nil {
 				st, err = adapter.NewSession(fctx, backend.SessionOptions{
 					CWD:   cwd,
 					Model: opts.model,
 					Mode:  backend.Mode(opts.mode),
 				})
+				resumed = false
 			}
-			if err != nil {
-				_ = adapter.Close()
-				return nil, backend.SessionState{}, "", err
-			}
-			return adapter, st, "", nil
-		default:
-			return nil, backend.SessionState{}, "", fmt.Errorf("AI tool tidak dikenal: %s", toolID)
+		} else {
+			st, err = adapter.NewSession(fctx, backend.SessionOptions{
+				CWD:   cwd,
+				Model: opts.model,
+				Mode:  backend.Mode(opts.mode),
+			})
 		}
+		if err != nil {
+			_ = adapter.Close()
+			return nil, backend.SessionState{}, false, warn, err
+		}
+		return adapter, st, resumed, warn, nil
+	}
+
+	factory := func(fctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error) {
+		b, st, _, warn, err := switchFactory(fctx, toolID, "", false)
+		return b, st, warn, err
 	}
 
 	return tui.Run(ctx, tui.RunConfig{
@@ -226,6 +248,7 @@ func runTUI(opts cliOptions, cfg config.Config, cwd string, logger *debuglog.Log
 		InitialMode:      opts.mode,
 		PreferredTool:    config.ResolveTool(opts.tool, cfg),
 		RulesDir:         config.ResolveRulesDir(opts.rulesDir, cfg),
+		MemoryConfig:     memCfg,
 		Version:          version,
 		CWD:              cwd,
 		Config:           cfg,
@@ -234,7 +257,8 @@ func runTUI(opts cliOptions, cfg config.Config, cwd string, logger *debuglog.Log
 		DetectFn: func(dctx context.Context) []detect.ToolStatus {
 			return detect.DetectAll(dctx, cfg, opts.agyPath, opts.claudePath)
 		},
-		BackendFactory: factory,
+		BackendFactory:       factory,
+		SwitchBackendFactory: switchFactory,
 	})
 }
 

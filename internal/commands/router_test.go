@@ -28,6 +28,7 @@ func TestRouterResolutionAndConflicts(t *testing.T) {
 		{"local all-md", "/all-md", "", KindLocal, "all-md", ""},
 		{"local rules alias", "/rules", "", KindLocal, "all-md", ""},
 		{"local skills alias", "/skills", "", KindLocal, "all-md", ""},
+		{"local memory", "/memory", "", KindLocal, "memory", ""},
 		{"agent plan", "/plan build tui", "", KindAgent, "plan", "/plan build tui"},
 		{"collision raw favors local", "/model", "", KindLocal, "model", ""},
 		{"collision popup selects agent", "/model", SourceAgent, KindAgent, "model", "/model"},

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
@@ -10,6 +11,8 @@ import (
 
 	"owl-agent/internal/commands"
 )
+
+const fileIndexTTL = 30 * time.Second
 
 type popupKind int
 
@@ -25,6 +28,7 @@ type InputModel struct {
 	ta              textarea.Model
 	reg             *commands.Registry
 	fileIndex       *FileIndex
+	fileIndexing    bool
 	suggestions     []commands.Entry
 	fileSuggestions []FileEntry
 	popupMode       popupKind
@@ -78,10 +82,37 @@ func applyTextareaTheme(ta *textarea.Model, theme Theme) {
 
 func (m *InputModel) SetFileIndex(idx *FileIndex) {
 	m.fileIndex = idx
+	m.fileIndexing = false
+}
+
+func (m *InputModel) SetFileIndexing(v bool) {
+	m.fileIndexing = v
+}
+
+func (m *InputModel) InvalidateFileIndex() {
+	m.fileIndex = nil
+	m.fileIndexing = false
+}
+
+func (m *InputModel) NeedsFileIndex(cwd string) bool {
+	if cwd == "" || m.fileIndexing {
+		return false
+	}
+	if _, _, ok := ActiveAtToken(m.ta.Value()); !ok {
+		return false
+	}
+	if m.fileIndex == nil || m.fileIndex.Root != cwd {
+		return true
+	}
+	if !m.fileIndex.BuiltAt.IsZero() && time.Since(m.fileIndex.BuiltAt) > fileIndexTTL {
+		return true
+	}
+	return false
 }
 
 func (m *InputModel) RefreshFileIndex(cwd string) {
 	m.fileIndex = NewFileIndex(cwd)
+	m.fileIndexing = false
 }
 
 func (m *InputModel) AddAttachment(img AttachedImage) {
@@ -148,7 +179,7 @@ func (m *InputModel) Reset() {
 
 func (m *InputModel) PopupOpen() bool {
 	return (m.popupMode == popupSlash && len(m.suggestions) > 0) ||
-		(m.popupMode == popupFile && len(m.fileSuggestions) > 0)
+		(m.popupMode == popupFile && (len(m.fileSuggestions) > 0 || m.fileIndexing))
 }
 
 func (m *InputModel) ClosePopup() {
@@ -159,16 +190,25 @@ func (m *InputModel) RefreshSuggestions() {
 	val := m.ta.Value()
 
 	// 1. Check @file token first.
-	if start, query, ok := ActiveAtToken(val); ok && m.fileIndex != nil {
-		matches := m.fileIndex.Suggest(query, 8)
-		if len(matches) > 0 {
+	if start, query, ok := ActiveAtToken(val); ok {
+		if m.fileIndex != nil {
+			matches := m.fileIndex.Suggest(query, 8)
+			if len(matches) > 0 {
+				m.popupMode = popupFile
+				m.atStart = start
+				m.fileSuggestions = matches
+				m.suggestions = nil
+				if m.selIdx >= len(m.fileSuggestions) {
+					m.selIdx = 0
+				}
+				return
+			}
+		} else if m.fileIndexing {
 			m.popupMode = popupFile
 			m.atStart = start
-			m.fileSuggestions = matches
+			m.fileSuggestions = nil
 			m.suggestions = nil
-			if m.selIdx >= len(m.fileSuggestions) {
-				m.selIdx = 0
-			}
+			m.selIdx = 0
 			return
 		}
 	}
@@ -311,6 +351,9 @@ func (m *InputModel) HandleKey(msg tea.KeyMsg) (submitAction, tea.Cmd) {
 func (m *InputModel) ViewPopup() string {
 	if !m.PopupOpen() {
 		return ""
+	}
+	if m.popupMode == popupFile && len(m.fileSuggestions) == 0 && m.fileIndexing {
+		return indentBlock(m.theme.PopupBox.Width(maxInt(20, m.width-4)).Render(m.theme.DimText.Render("mengindeks…")), "  ")
 	}
 	n := m.popupCount()
 	maxShow := 7

@@ -97,6 +97,29 @@ func TestLoadSaveAndResolveAgyPath(t *testing.T) {
 	if rd := ResolveRulesDir("/flag/rules", loaded); rd != "/flag/rules" {
 		t.Fatalf("ResolveRulesDir flag = %q, want /flag/rules", rd)
 	}
+
+	// EffectiveMemoryConfig defaults and overrides
+	defMem := (Config{}).EffectiveMemoryConfig()
+	if !defMem.Enabled || defMem.MaxHandoffBytes != 8192 || !defMem.PreserveChatViewOnSwitch || !defMem.UseGit || !defMem.ResumeNative || defMem.PersistOnExit || defMem.PersistTTLDays != 7 {
+		t.Fatalf("unexpected default EffectiveMemoryConfig: %+v", defMem)
+	}
+	f := false
+	loaded.Memory = MemoryConfig{
+		Enabled:         &f,
+		MaxHandoffBytes: 4096,
+		PersistOnExit:   true,
+	}
+	if err := Save(cfgPath, loaded); err != nil {
+		t.Fatalf("Save with Memory: %v", err)
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with Memory: %v", err)
+	}
+	eff := reloaded.EffectiveMemoryConfig()
+	if eff.Enabled || eff.MaxHandoffBytes != 4096 || !eff.PersistOnExit || !eff.PreserveChatViewOnSwitch {
+		t.Fatalf("unexpected reloaded EffectiveMemoryConfig: %+v", eff)
+	}
 }
 
 func TestLegacyFlatConfigMigrationAndBackup(t *testing.T) {

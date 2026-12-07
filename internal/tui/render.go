@@ -6,12 +6,16 @@ import (
 	"github.com/charmbracelet/glamour"
 )
 
+const maxMarkdownCacheEntries = 64
+
 // MarkdownCache caches glamour-rendered markdown per message ID and width.
-// It always passes an explicit glamour style (dark/light/notty) instead of
-// WithAutoStyle() so terminal OSC queries never race with Bubble Tea.
+// It lazily initializes glamour.TermRenderer on first render and passes an
+// explicit style (dark/light/notty) instead of WithAutoStyle() so terminal OSC
+// queries never race with Bubble Tea.
 type MarkdownCache struct {
 	width    int
 	styleKey string
+	theme    Theme
 	renderer *glamour.TermRenderer
 	entries  map[int]string
 }
@@ -40,38 +44,54 @@ func styleNameForTheme(t Theme) string {
 	return "dark"
 }
 
-// Configure updates width/style and invalidates cached renders only when changed.
+// Configure updates width/style and invalidates cached renders when changed.
+// Renderer initialization is deferred until the first markdown render.
 func (c *MarkdownCache) Configure(theme Theme, width int) {
 	if width < 20 {
 		width = 20
 	}
 	sk := styleNameForTheme(theme)
-	if c.width == width && c.styleKey == sk && c.renderer != nil {
+	if c.width == width && c.styleKey == sk {
+		c.theme = theme
 		return
 	}
 	c.width = width
 	c.styleKey = sk
-	c.entries = make(map[int]string)
+	c.theme = theme
+	c.renderer = nil
+	if len(c.entries) > 0 {
+		c.entries = make(map[int]string)
+	}
+}
 
+func (c *MarkdownCache) ensureRenderer() *glamour.TermRenderer {
+	if c.renderer != nil {
+		return c.renderer
+	}
+	if c.width < 20 {
+		c.width = 20
+	}
+	if c.styleKey == "" {
+		c.styleKey = styleNameForTheme(c.theme)
+	}
 	var styleOpt glamour.TermRendererOption
-	switch sk {
+	switch c.styleKey {
 	case "mono-dark":
 		styleOpt = glamour.WithStylesFromJSONBytes(monoDarkGlamourStyle)
 	case "mono-light":
 		styleOpt = glamour.WithStylesFromJSONBytes(monoLightGlamourStyle)
 	default:
-		styleOpt = glamour.WithStandardStyle(sk)
+		styleOpt = glamour.WithStandardStyle(c.styleKey)
 	}
 
 	r, err := glamour.NewTermRenderer(
 		styleOpt,
-		glamour.WithWordWrap(width),
+		glamour.WithWordWrap(c.width),
 	)
 	if err == nil {
 		c.renderer = r
-	} else {
-		c.renderer = nil
 	}
+	return c.renderer
 }
 
 // Clear drops all cached entries.
@@ -84,23 +104,30 @@ func (c *MarkdownCache) Invalidate(msgID int) {
 	delete(c.entries, msgID)
 }
 
+// RenderOnce renders markdown without retaining a duplicate copy in MarkdownCache.
+func (c *MarkdownCache) RenderOnce(md string) string {
+	r := c.ensureRenderer()
+	if r == nil {
+		return md
+	}
+	out, err := r.Render(md)
+	if err != nil {
+		return md
+	}
+	return normalizeRenderedMarkdown(out)
+}
+
 // Render returns cached rendered markdown for msgID, or renders and caches it.
 func (c *MarkdownCache) Render(msgID int, md string) string {
 	if cached, ok := c.entries[msgID]; ok {
 		return cached
 	}
-	if c.renderer == nil {
-		c.entries[msgID] = md
-		return md
+	if len(c.entries) >= maxMarkdownCacheEntries {
+		c.entries = make(map[int]string)
 	}
-	out, err := c.renderer.Render(md)
-	if err != nil {
-		c.entries[msgID] = md
-		return md
-	}
-	trimmed := normalizeRenderedMarkdown(out)
-	c.entries[msgID] = trimmed
-	return trimmed
+	rendered := c.RenderOnce(md)
+	c.entries[msgID] = rendered
+	return rendered
 }
 
 func normalizeRenderedMarkdown(out string) string {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"owl-agent/internal/backend"
@@ -33,17 +34,20 @@ var skippedDirs = map[string]bool{
 type FileEntry struct {
 	RelPath string
 	IsDir   bool
+	lowRel  string
+	lowBase string
 }
 
 // FileIndex indexes workspace files rooted at cwd.
 type FileIndex struct {
 	Root    string
 	Entries []FileEntry
+	BuiltAt time.Time
 }
 
 // NewFileIndex walks root and collects up to maxIndexedFiles entries.
 func NewFileIndex(root string) *FileIndex {
-	idx := &FileIndex{Root: root}
+	idx := &FileIndex{Root: root, BuiltAt: time.Now()}
 	if root == "" {
 		return idx
 	}
@@ -68,7 +72,14 @@ func NewFileIndex(root string) *FileIndex {
 		if d.IsDir() {
 			rel += "/"
 		}
-		idx.Entries = append(idx.Entries, FileEntry{RelPath: rel, IsDir: d.IsDir()})
+		lowRel := strings.ToLower(rel)
+		lowBase := strings.ToLower(filepath.Base(strings.TrimSuffix(rel, "/")))
+		idx.Entries = append(idx.Entries, FileEntry{
+			RelPath: rel,
+			IsDir:   d.IsDir(),
+			lowRel:  lowRel,
+			lowBase: lowBase,
+		})
 		if len(idx.Entries) >= maxIndexedFiles {
 			return fs.SkipAll
 		}
@@ -96,8 +107,14 @@ func (idx *FileIndex) Suggest(query string, limit int) []FileEntry {
 	}
 	var out []scored
 	for _, e := range idx.Entries {
-		low := strings.ToLower(e.RelPath)
-		base := strings.ToLower(filepath.Base(strings.TrimSuffix(e.RelPath, "/")))
+		low := e.lowRel
+		if low == "" {
+			low = strings.ToLower(e.RelPath)
+		}
+		base := e.lowBase
+		if base == "" {
+			base = strings.ToLower(filepath.Base(strings.TrimSuffix(e.RelPath, "/")))
+		}
 		if q == "" {
 			out = append(out, scored{entry: e, score: 3})
 			continue
@@ -228,10 +245,14 @@ func ExtractPromptInput(cwd, text string, attached []AttachedImage) (backend.Inp
 	}
 
 	for _, img := range attached {
+		b64 := img.Base64Data
+		if len(img.RawData) > 0 {
+			b64 = base64.StdEncoding.EncodeToString(img.RawData)
+		}
 		input.Images = append(input.Images, backend.ImageAttachment{
 			Label:      img.Label,
 			MimeType:   img.MimeType,
-			Base64Data: img.Base64Data,
+			Base64Data: b64,
 		})
 		labels = append(labels, img.Label)
 	}

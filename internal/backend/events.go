@@ -80,6 +80,20 @@ type PlanProposal struct {
 
 func (PlanProposal) isBackendEvent() {}
 
+// PlanItem represents one structured to-do/plan step reported by a backend.
+type PlanItem struct {
+	Text   string
+	Status string // "pending" | "in_progress" | "done"
+}
+
+// PlanEvent updates the current structured plan/to-do state (e.g. Claude TodoWrite).
+type PlanEvent struct {
+	SessionID SessionID
+	Items     []PlanItem
+}
+
+func (PlanEvent) isBackendEvent() {}
+
 // ModeChanged synchronizes the active normalized execution mode.
 type ModeChanged struct {
 	SessionID SessionID

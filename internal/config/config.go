@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"owl-agent/internal/memory"
 )
 
 // GeneralConfig stores top-level TUI and active-tool preferences.
@@ -31,11 +33,23 @@ type AntigravityConfig struct {
 	Bin string `toml:"bin"`
 }
 
+// MemoryConfig stores V4 cross-tool switch memory settings under [memory].
+type MemoryConfig struct {
+	Enabled                  *bool `toml:"enabled,omitempty"`
+	MaxHandoffBytes          int   `toml:"max_handoff_bytes,omitempty"`
+	PreserveChatViewOnSwitch *bool `toml:"preserve_chat_view_on_switch,omitempty"`
+	UseGit                   *bool `toml:"use_git,omitempty"`
+	ResumeNative             *bool `toml:"resume_native,omitempty"`
+	PersistOnExit            bool  `toml:"persist_on_exit,omitempty"`
+	PersistTTLDays           int   `toml:"persist_ttl_days,omitempty"`
+}
+
 // Config holds user preferences stored in ~/.config/owl/config.toml.
 type Config struct {
 	General     GeneralConfig     `toml:"general"`
 	Claude      ClaudeConfig      `toml:"claude"`
 	Antigravity AntigravityConfig `toml:"antigravity"`
+	Memory      MemoryConfig      `toml:"memory"`
 
 	// Convenience mirrors synchronized with General.Theme and Antigravity.Bin.
 	Theme   string `toml:"-"`
@@ -49,6 +63,7 @@ type rawDiskConfig struct {
 	General     GeneralConfig     `toml:"general"`
 	Claude      ClaudeConfig      `toml:"claude"`
 	Antigravity AntigravityConfig `toml:"antigravity"`
+	Memory      MemoryConfig      `toml:"memory"`
 	// Legacy v1/v2 flat keys
 	LegacyAgyPath string `toml:"agy_path"`
 	LegacyTheme   string `toml:"theme"`
@@ -111,6 +126,7 @@ func Load(path string) (Config, error) {
 	cfg.General = raw.General
 	cfg.Claude = raw.Claude
 	cfg.Antigravity = raw.Antigravity
+	cfg.Memory = raw.Memory
 
 	if cfg.General.Theme == "" && raw.LegacyTheme != "" {
 		cfg.General.Theme = raw.LegacyTheme
@@ -167,10 +183,12 @@ func Save(path string, cfg Config) error {
 		General     GeneralConfig     `toml:"general"`
 		Claude      ClaudeConfig      `toml:"claude"`
 		Antigravity AntigravityConfig `toml:"antigravity"`
+		Memory      MemoryConfig      `toml:"memory,omitempty"`
 	}{
 		General:     cfg.General,
 		Claude:      cfg.Claude,
 		Antigravity: cfg.Antigravity,
+		Memory:      cfg.Memory,
 	}
 	if err := toml.NewEncoder(f).Encode(disk); err != nil {
 		return fmt.Errorf("encode config %s: %w", path, err)
@@ -278,6 +296,31 @@ func resolveBinary(defaultName string, candidates []binCandidate) (string, error
 		return "", fmt.Errorf("%s binary not found in PATH: %w", defaultName, err)
 	}
 	return p, nil
+}
+
+// EffectiveMemoryConfig merges configured [memory] overrides with V4 defaults.
+func (c Config) EffectiveMemoryConfig() memory.Config {
+	out := memory.DefaultConfig()
+	if c.Memory.Enabled != nil {
+		out.Enabled = *c.Memory.Enabled
+	}
+	if c.Memory.MaxHandoffBytes > 0 {
+		out.MaxHandoffBytes = c.Memory.MaxHandoffBytes
+	}
+	if c.Memory.PreserveChatViewOnSwitch != nil {
+		out.PreserveChatViewOnSwitch = *c.Memory.PreserveChatViewOnSwitch
+	}
+	if c.Memory.UseGit != nil {
+		out.UseGit = *c.Memory.UseGit
+	}
+	if c.Memory.ResumeNative != nil {
+		out.ResumeNative = *c.Memory.ResumeNative
+	}
+	out.PersistOnExit = c.Memory.PersistOnExit
+	if c.Memory.PersistTTLDays > 0 {
+		out.PersistTTLDays = c.Memory.PersistTTLDays
+	}
+	return out
 }
 
 func firstNonEmpty(a, b string) string {

@@ -49,6 +49,7 @@ func NewRegistry() *Registry {
 			{Name: "theme", Description: "Switch TUI color theme", Source: SourceLocal},
 			{Name: "copy", Description: "Copy last assistant response to clipboard", Source: SourceLocal},
 			{Name: "all-md", Description: "Kelola all-md: import, hapus, all-aktif / pilih skill (alias: /rules, /skills)", Source: SourceLocal},
+			{Name: "memory", Description: "Kelola memori switch /ai-tool (preview, pin, goal, clear, compact)", Source: SourceLocal},
 			{Name: "help", Description: "Show local and agent slash commands", Source: SourceLocal},
 			{Name: "debug", Description: "Show active debug log path", Source: SourceLocal},
 			{Name: "exit", Description: "Exit owl-agent cleanly (alias: /quit)", Source: SourceLocal},

@@ -208,3 +208,18 @@ func TestClaudeWriteAndMultiEditEmitDiffEvents(t *testing.T) {
 		t.Fatalf("unexpected MultiEdit diff: %+v", diffs[1])
 	}
 }
+
+func TestClaudeTodoWriteEmitsPlanEvent(t *testing.T) {
+	a := New()
+	a.handleLine([]byte(`{"type":"assistant","session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"tw1","name":"TodoWrite","input":{"todos":[{"content":"Step A","status":"completed"},{"content":"Step B","status":"in_progress"}]}}]}}`))
+
+	var gotPlan *backend.PlanEvent
+	for len(a.events) > 0 {
+		if pe, ok := (<-a.events).(backend.PlanEvent); ok {
+			gotPlan = &pe
+		}
+	}
+	if gotPlan == nil || len(gotPlan.Items) != 2 || gotPlan.Items[0].Status != "done" || gotPlan.Items[1].Status != "in_progress" {
+		t.Fatalf("unexpected PlanEvent from TodoWrite: %+v", gotPlan)
+	}
+}

@@ -236,3 +236,9 @@ type Backend interface {
 	SessionTokens(id SessionID) (TokenUsage, bool)
 	RespondPermission(ctx context.Context, reqID string, d Decision) error
 }
+
+// SilentResumer is an optional capability for backends that can attach to an existing
+// session without replaying chat history into the event stream (e.g. ACP session/resume).
+type SilentResumer interface {
+	SilentResumeSession(ctx context.Context, id SessionID, cwd string) (SessionState, error)
+}

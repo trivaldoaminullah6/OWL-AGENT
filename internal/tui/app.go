@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"owl-agent/internal/config"
 	"owl-agent/internal/detect"
 	"owl-agent/internal/knowledge"
+	"owl-agent/internal/memory"
 )
 
 // RunConfig configures the interactive TUI session.
@@ -31,6 +33,8 @@ type RunConfig struct {
 	InitialMode      string
 	PreferredTool    string
 	RulesDir         string
+	MemoryConfig     memory.Config
+	MemoryPersistDir string
 	Version          string
 	CWD              string
 	Config           config.Config
@@ -38,17 +42,19 @@ type RunConfig struct {
 	DebugPath        string
 	Warning          string
 
-	DetectFn       func(context.Context) []detect.ToolStatus
-	BackendFactory func(ctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error)
+	DetectFn             func(context.Context) []detect.ToolStatus
+	BackendFactory       func(ctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error)
+	SwitchBackendFactory func(ctx context.Context, toolID string, resumeID backend.SessionID, silent bool) (backend.Backend, backend.SessionState, bool, string, error)
 }
 
 // Model is the root Bubble Tea model for OWL-AGENT.
 type Model struct {
-	backend        backend.Backend
-	backendGen     int
-	detectFn       func(context.Context) []detect.ToolStatus
-	backendFactory func(ctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error)
-	onAttach       func(b backend.Backend, gen int)
+	backend              backend.Backend
+	backendGen           int
+	detectFn             func(context.Context) []detect.ToolStatus
+	backendFactory       func(ctx context.Context, toolID string) (backend.Backend, backend.SessionState, string, error)
+	switchBackendFactory func(ctx context.Context, toolID string, resumeID backend.SessionID, silent bool) (backend.Backend, backend.SessionState, bool, string, error)
+	onAttach             func(b backend.Backend, gen int)
 
 	reg     *commands.Registry
 	router  *commands.Router
@@ -68,12 +74,21 @@ type Model struct {
 	rulesDir          string
 	allMDMode         string
 	allMDSelected     map[string]bool
-	allKnowledge      knowledge.Bundle
-	knowledge         knowledge.Bundle
-	injectedRulesHash map[backend.SessionID]string
-	pendingRulesHash  string
-	pendingRulesSID   backend.SessionID
-	cwd               string
+	allKnowledge       knowledge.Bundle
+	knowledge          knowledge.Bundle
+	injectedRulesHash  map[string]string
+	pendingRulesHash   string
+	pendingRulesKey    string
+	cwd                string
+	memory             *memory.Store
+	memoryCfg          memory.Config
+	memoryPersistDir   string
+	activeTurnUser     string
+	activeTurnFinal    strings.Builder
+	activeTurnLastTool string
+	pendingHandoffTool string
+	compactingMemory   bool
+	compactBuf         strings.Builder
 
 	toolStatuses  []detect.ToolStatus
 	activeToolID  string
@@ -89,8 +104,9 @@ type Model struct {
 	pendingAutoText   string
 	pendingAutoAttach []AttachedImage
 
-	streaming     bool
-	turnStartedAt time.Time
+	streaming      bool
+	flushScheduled bool
+	turnStartedAt  time.Time
 	quitArmed     bool
 	quitSeq   int
 	width     int
@@ -127,16 +143,23 @@ func NewModel(b backend.Backend, rc RunConfig) Model {
 		}
 	}
 
+	memCfg := rc.MemoryConfig
+	if memCfg.MaxHandoffBytes == 0 && !memCfg.Enabled {
+		memCfg = rc.Config.EffectiveMemoryConfig()
+	}
+	memStore := memory.NewStore(rc.CWD, memCfg, nil)
+
 	m := Model{
-		backend:           b,
-		backendGen:        1,
-		detectFn:          rc.DetectFn,
-		backendFactory:    rc.BackendFactory,
-		reg:               reg,
-		router:            router,
-		chat:              NewChatModel(theme, w, 18),
-		input:             NewInputModel(theme, reg, w),
-		spinner:           sp,
+		backend:              b,
+		backendGen:           1,
+		detectFn:             rc.DetectFn,
+		backendFactory:       rc.BackendFactory,
+		switchBackendFactory: rc.SwitchBackendFactory,
+		reg:                  reg,
+		router:               router,
+		chat:                 NewChatModel(theme, w, 18),
+		input:                NewInputModel(theme, reg, w),
+		spinner:              sp,
 		header: HeaderState{
 			Version:       rc.Version,
 			CWD:           rc.CWD,
@@ -154,21 +177,23 @@ func NewModel(b backend.Backend, rc RunConfig) Model {
 		rulesDir:          rc.RulesDir,
 		allMDMode:         knowledge.NormalizeMode(rc.Config.General.AllMDMode),
 		allMDSelected:     selMap,
-		injectedRulesHash: make(map[backend.SessionID]string),
+		injectedRulesHash: make(map[string]string),
 		cwd:               rc.CWD,
-		toolStatuses:     statuses,
-		checkingTools:    checking,
-		width:            w,
-		height:           h,
-		saveConfigFn:     config.Save,
-		readClipImageFn:  ReadClipboardImage,
-		readClipTextFn:   ReadClipboardText,
-		writeClipTextFn:  WriteClipboardText,
+		memory:            memStore,
+		memoryCfg:         memCfg,
+		memoryPersistDir:  rc.MemoryPersistDir,
+		toolStatuses:      statuses,
+		checkingTools:     checking,
+		width:             w,
+		height:            h,
+		saveConfigFn:      config.Save,
+		readClipImageFn:   ReadClipboardImage,
+		readClipTextFn:    ReadClipboardText,
+		writeClipTextFn:   WriteClipboardText,
 	}
 
 	if rc.CWD != "" {
 		m.chat.SetCWD(rc.CWD)
-		m.input.RefreshFileIndex(rc.CWD)
 	}
 	m.reloadKnowledge()
 	if b != nil {
@@ -177,12 +202,35 @@ func NewModel(b backend.Backend, rc RunConfig) Model {
 	if rc.InitialSession != nil {
 		m.applySessionState(*rc.InitialSession)
 	}
+	if memCfg.PersistOnExit && memCfg.Enabled {
+		lctx, lcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		loaded, warn := m.memory.LoadSnapshot(lctx, rc.MemoryPersistDir)
+		lcancel()
+		if warn != "" {
+			m.chat.AddSystem("Memory: " + warn)
+		} else if loaded {
+			m.chat.AddSystem(fmt.Sprintf("Memori sesi sebelumnya dimuat (%d turn).", m.memory.Stats(context.Background(), m.activeToolID).TotalTurns))
+		}
+	}
+	m.refreshHandoffHeader()
 	m.chat.SetHeader(m.header)
 	if rc.Warning != "" {
 		m.chat.AddSystem("Warning: " + rc.Warning)
 	}
 	m.recalcLayout()
 	return m
+}
+
+func (m *Model) rulesKey() string {
+	return m.activeToolID + ":" + string(m.sessionID)
+}
+
+func (m *Model) refreshHandoffHeader() {
+	if m.memory == nil {
+		m.header.HandoffBadge = ""
+		return
+	}
+	m.header.HandoffBadge = m.memory.PendingBadge(m.activeToolID)
 }
 
 func (m *Model) isAllMDEnabled() bool {
@@ -325,8 +373,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		m.chat.SetSpinnerFrame(m.spinner.View())
 		return m, cmd
+
+	case FlushChatMsg:
+		m.flushScheduled = false
+		m.chat.Flush()
+		return m, nil
+
+	case FileIndexReadyMsg:
+		if msg.Root == m.cwd && msg.Index != nil {
+			m.input.SetFileIndex(msg.Index)
+			m.input.RefreshSuggestions()
+			m.recalcLayout()
+		}
+		return m, nil
 
 	case QuitTimeoutMsg:
 		if msg.Seq == m.quitSeq {
@@ -345,9 +405,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.streaming = false
+		m.compactingMemory = false
 		m.turnStartedAt = time.Time{}
 		m.pendingRulesHash = ""
-		m.pendingRulesSID = ""
+		m.pendingRulesKey = ""
+		m.pendingHandoffTool = ""
 		m.header.Streaming = false
 		m.chat.FinishStreaming(true)
 		m.chat.AddError("Koneksi backend CLI terputus.")
@@ -384,10 +446,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.backend = msg.Backend
 		m.noReadyTool = false
 		m.streaming = false
+		m.compactingMemory = false
 		m.turnStartedAt = time.Time{}
 		m.pendingRulesHash = ""
-		m.pendingRulesSID = ""
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.pendingRulesKey = ""
+		m.pendingHandoffTool = ""
 		m.header.Streaming = false
 		m.header.Tokens = nil
 		m.header.ContextUsed = 0
@@ -395,9 +458,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.autoConfirmed = false
 		m.pendingAutoText = ""
 		m.pendingAutoAttach = nil
-		m.chat.Clear()
+		preserveChat := m.memoryCfg.PreserveChatViewOnSwitch && len(m.chat.entries) > 0
+		if !preserveChat {
+			m.chat.Clear()
+		m.input.InvalidateFileIndex()
+		}
 		m.syncBackendHeader(msg.Backend)
 		m.applySessionState(msg.State)
+		if m.memory != nil {
+			m.memory.MarkEntered(msg.Backend.ID(), string(msg.State.SessionID), msg.ResumedNative)
+			m.refreshHandoffHeader()
+		}
 		for i := range m.toolStatuses {
 			if m.toolStatuses[i].ID == msg.Backend.ID() {
 				m.toolStatuses[i].Status = detect.StatusReady
@@ -414,7 +485,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Warning != "" {
 			m.chat.AddSystem("Warning: " + msg.Warning)
 		}
-		m.chat.AddSystem(fmt.Sprintf("Tool aktif: %s (sesi: %s)", msg.Backend.Name(), m.sessionID))
+		switchNotice := fmt.Sprintf("Tool aktif: %s (sesi: %s)", msg.Backend.Name(), m.sessionID)
+		if m.memory != nil && m.memory.NeedsHandoff(msg.Backend.ID()) {
+			mode := m.memory.HandoffMode(msg.Backend.ID())
+			if msg.ResumedNative && mode == "delta" {
+				switchNotice += " · session dilanjutkan (delta)"
+			} else {
+				switchNotice += " · session baru (konteks penuh)"
+			}
+		}
+		if preserveChat {
+			m.chat.AddSwitchBanner(switchNotice)
+		} else {
+			m.chat.AddSystem(switchNotice)
+		}
 		m.cfg.General.Tool = msg.Backend.ID()
 		if m.saveConfigFn != nil {
 			_ = m.saveConfigFn("", m.cfg)
@@ -428,15 +512,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.modal.Loading = false
 		m.pendingRulesHash = ""
-		m.pendingRulesSID = ""
+		m.pendingRulesKey = ""
+		m.pendingHandoffTool = ""
 		if msg.Err != nil {
 			m.chat.AddError(msg.Err.Error())
 			return m, nil
 		}
 		if !msg.IsLoad {
 			m.chat.Clear()
+		m.input.InvalidateFileIndex()
 		}
 		m.applySessionState(msg.State)
+		m.refreshHandoffHeader()
 		if msg.IsLoad {
 			m.chat.AddSystem("Sesi dimuat: " + string(m.sessionID))
 		} else {
@@ -559,44 +646,131 @@ func (m *Model) handleInitialDetection(statuses []detect.ToolStatus) tea.Cmd {
 		return nil
 	}
 
-	if m.backendFactory == nil {
+	if m.switchBackendFactory == nil && m.backendFactory == nil {
 		return nil
 	}
 	return m.switchBackendCmd(chosen)
 }
 
 func (m *Model) switchBackendCmd(toolID string) tea.Cmd {
+	switchFactory := m.switchBackendFactory
 	factory := m.backendFactory
 	old := m.backend
+	oldToolID := m.activeToolID
+	oldSID := m.sessionID
+	mem := m.memory
+	silent := m.memoryCfg.PreserveChatViewOnSwitch
+	var resumeID backend.SessionID
+	if mem != nil && m.memoryCfg.ResumeNative {
+		if sid := mem.SessionFor(toolID); sid != "" {
+			resumeID = backend.SessionID(sid)
+		}
+	}
 	return func() tea.Msg {
+		if mem != nil && old != nil && oldToolID != "" {
+			mctx, mcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			mem.MarkLeaving(mctx, oldToolID, string(oldSID))
+			mcancel()
+		}
 		if old != nil {
 			_ = old.Close()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		if switchFactory != nil {
+			b, st, resumed, warn, err := switchFactory(ctx, toolID, resumeID, silent)
+			return BackendSwitchedMsg{Backend: b, State: st, ToolID: toolID, ResumedNative: resumed, Warning: warn, Err: err}
 		}
 		if factory == nil {
 			return BackendSwitchedMsg{ToolID: toolID, Err: fmt.Errorf("backend factory unavailable")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
 		b, st, warn, err := factory(ctx, toolID)
 		return BackendSwitchedMsg{Backend: b, State: st, ToolID: toolID, Warning: warn, Err: err}
 	}
 }
 
+func (m *Model) scheduleChatFlush() tea.Cmd {
+	if m.flushScheduled {
+		return nil
+	}
+	m.flushScheduled = true
+	return tea.Tick(60*time.Millisecond, func(time.Time) tea.Msg {
+		return FlushChatMsg{}
+	})
+}
+
 func (m *Model) handleBackendEvent(ev backend.Event) tea.Cmd {
+	if m.compactingMemory {
+		switch e := ev.(type) {
+		case backend.TextDelta:
+			if !e.IsUser {
+				m.compactBuf.WriteString(e.Text)
+			}
+		case backend.TurnEnd:
+			m.streaming = false
+			m.compactingMemory = false
+			m.header.Streaming = false
+			m.turnStartedAt = time.Time{}
+			summary := strings.TrimSpace(m.compactBuf.String())
+			m.compactBuf.Reset()
+			if e.Err == nil && e.StopReason != "cancelled" && summary != "" && m.memory != nil {
+				_ = m.memory.Pin(summary)
+				m.chat.AddSystem("Memory compact disimpan ke pin.")
+			} else if e.Err != nil {
+				m.chat.AddSystem("Memory compact gagal, state tidak berubah: " + e.Err.Error())
+			}
+			m.chat.SetHeader(m.header)
+			m.recalcLayout()
+		}
+		return nil
+	}
+
 	switch e := ev.(type) {
 	case backend.TextDelta:
 		if e.IsUser {
 			m.chat.AddUser(e.Text)
 		} else {
-			m.chat.AppendAssistant(e.Text)
+			m.activeTurnFinal.WriteString(e.Text)
+			m.chat.AppendAssistantNoRefresh(e.Text)
+			return m.scheduleChatFlush()
 		}
 	case backend.ThoughtDelta:
-		m.chat.AppendThought(e.Text)
+		m.chat.AppendThoughtNoRefresh(e.Text)
+		return m.scheduleChatFlush()
 	case backend.ToolCallEvent:
+		if m.activeTurnFinal.Len() > 0 {
+			m.activeTurnFinal.Reset()
+		}
+		if e.Name != "" {
+			detail := e.Title
+			if detail == "" {
+				detail = e.Name
+			}
+			m.activeTurnLastTool = strings.TrimSpace(e.Name + " " + detail)
+		}
+		if m.memory != nil {
+			m.memory.RecordToolCall(m.activeToolID, e.Name, e.Title, e.Args, e.Status, e.Output)
+		}
 		m.chat.UpsertToolCall(e.ToolCallID, e.Name, e.Title, e.Status, e.Args, e.Output)
 	case backend.DiffEvent:
+		if m.memory != nil {
+			m.memory.RecordDiff(e.Path, e.Hunk)
+		}
 		m.chat.AddDiff(e.Path, e.Hunk)
+	case backend.PlanEvent:
+		if m.memory != nil {
+			items := make([]memory.PlanItem, 0, len(e.Items))
+			for _, it := range e.Items {
+				items = append(items, memory.PlanItem{Text: it.Text, Status: it.Status})
+			}
+			m.memory.SetPlan(items)
+		}
 	case backend.PlanProposal:
+		if m.memory != nil {
+			if items := memory.ExtractPlanFromProposal(e.Title, e.Plan); len(items) > 0 {
+				m.memory.SetPlan(items)
+			}
+		}
 		m.chat.AddPlan(e.Title, e.Plan)
 		m.modal.EnqueuePlan(e)
 	case backend.PermissionRequest:
@@ -629,11 +803,30 @@ func (m *Model) handleBackendEvent(ev backend.Event) tea.Cmd {
 	case backend.TurnEnd:
 		m.streaming = false
 		m.header.Streaming = false
-		if e.Err == nil && e.StopReason != "cancelled" && m.pendingRulesHash != "" && m.pendingRulesSID == m.sessionID {
-			m.injectedRulesHash[m.sessionID] = m.pendingRulesHash
+		success := e.Err == nil && e.StopReason != "cancelled"
+		if success && m.pendingRulesHash != "" && m.pendingRulesKey == m.rulesKey() {
+			m.injectedRulesHash[m.pendingRulesKey] = m.pendingRulesHash
 		}
 		m.pendingRulesHash = ""
-		m.pendingRulesSID = ""
+		m.pendingRulesKey = ""
+		if m.memory != nil {
+			if success && m.pendingHandoffTool == m.activeToolID {
+				m.memory.MarkHandoffDelivered(m.activeToolID)
+			}
+			m.memory.RecordTurn(
+				m.activeToolID,
+				m.activeTurnUser,
+				m.activeTurnFinal.String(),
+				m.activeTurnLastTool,
+				e.StopReason == "cancelled",
+				e.Err != nil,
+			)
+		}
+		m.pendingHandoffTool = ""
+		m.activeTurnUser = ""
+		m.activeTurnFinal.Reset()
+		m.activeTurnLastTool = ""
+		m.refreshHandoffHeader()
 		var elapsed time.Duration
 		if !m.turnStartedAt.IsZero() {
 			elapsed = time.Since(m.turnStartedAt)
@@ -649,6 +842,8 @@ func (m *Model) handleBackendEvent(ev backend.Event) tea.Cmd {
 			}
 		}
 		m.chat.FinishTurn(e.StopReason == "cancelled", elapsed, e.Usage)
+		m.chat.Flush()
+		m.flushScheduled = false
 		m.chat.SetHeader(m.header)
 		if e.Err != nil {
 			m.chat.AddError(e.Err.Error())
@@ -723,8 +918,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+v":
 		m.handlePasteKey()
+		idxCmd := m.maybeStartFileIndex()
 		m.recalcLayout()
-		return m, nil
+		return m, idxCmd
 	case "ctrl+x":
 		if n := m.input.ClearAttachments(); n > 0 {
 			m.chat.AddSystem(fmt.Sprintf("%d lampiran gambar dihapus.", n))
@@ -751,11 +947,33 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	if !act.Submitted {
+		idxCmd := m.maybeStartFileIndex()
 		m.recalcLayout()
+		if cmd != nil && idxCmd != nil {
+			return m, tea.Batch(cmd, idxCmd)
+		}
+		if idxCmd != nil {
+			return m, idxCmd
+		}
 		return m, cmd
 	}
 	m.recalcLayout()
 	return m, m.dispatchSubmit(act)
+}
+
+func (m *Model) maybeStartFileIndex() tea.Cmd {
+	if !m.input.NeedsFileIndex(m.cwd) {
+		return nil
+	}
+	cwd := m.cwd
+	m.input.SetFileIndexing(true)
+	m.input.RefreshSuggestions()
+	return func() tea.Msg {
+		return FileIndexReadyMsg{
+			Root:  cwd,
+			Index: NewFileIndex(cwd),
+		}
+	}
 }
 
 func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -875,6 +1093,9 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.modal.Kind == modalAllMD {
 		return m.handleAllMDModalKey(msg)
 	}
+	if m.modal.Kind == modalMemory {
+		return m.handleMemoryModalKey(msg)
+	}
 
 	switch key {
 	case "esc", "ctrl+c":
@@ -967,6 +1188,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				s := m.modal.Sessions[m.modal.SelIdx]
 				m.modal.Close()
 				m.chat.Clear()
+		m.input.InvalidateFileIndex()
 				cwd := s.CWD
 				if cwd == "" {
 					cwd = m.cwd
@@ -1045,7 +1267,7 @@ func (m *Model) replyDecisionCmd(reqID string, d backend.Decision) tea.Cmd {
 func (m *Model) dispatchSubmit(act submitAction) tea.Cmd {
 	res := m.router.Resolve(act.Text, act.SelectedSource)
 	if m.noReadyTool {
-		if res.Kind == commands.KindLocal && (res.Name == "ai-tool" || res.Name == "help" || res.Name == "exit" || res.Name == "theme" || res.Name == "all-md") {
+		if res.Kind == commands.KindLocal && (res.Name == "ai-tool" || res.Name == "help" || res.Name == "exit" || res.Name == "theme" || res.Name == "all-md" || res.Name == "memory") {
 			return m.execLocalCommand(res)
 		}
 		m.chat.AddSystem("Belum ada AI CLI yang siap. Jalankan /ai-tool untuk cek status atau /help.")
@@ -1094,6 +1316,11 @@ func (m *Model) sendPrompt(text string, attachments []AttachedImage) tea.Cmd {
 	}
 
 	input, labels, err := ExtractPromptInput(m.cwd, text, attachments)
+	for i := range attachments {
+		attachments[i].RawData = nil
+		attachments[i].Base64Data = ""
+	}
+	attachments = nil
 	if err != nil {
 		m.chat.AddError(err.Error())
 		return nil
@@ -1116,17 +1343,39 @@ func (m *Model) sendPrompt(text string, attachments []AttachedImage) tea.Cmd {
 	m.chat.AddUser(displayText)
 
 	m.pendingRulesHash = ""
-	m.pendingRulesSID = ""
-	if m.isAllMDEnabled() {
+	m.pendingRulesKey = ""
+	m.pendingHandoffTool = ""
+	trimmedInput := strings.TrimSpace(input.Text)
+	isAgentSlash := strings.HasPrefix(trimmedInput, "/")
+
+	var sysParts []string
+	if m.isAllMDEnabled() && !isAgentSlash {
 		m.reloadKnowledge()
-		trimmedInput := strings.TrimSpace(input.Text)
-		if m.knowledge.Hash != "" && m.injectedRulesHash[m.sessionID] != m.knowledge.Hash && !strings.HasPrefix(trimmedInput, "/") {
-			input.SystemContext = m.knowledge.PromptBlock()
-			m.pendingRulesHash = m.knowledge.Hash
-			m.pendingRulesSID = m.sessionID
+		rk := m.rulesKey()
+		if m.knowledge.Hash != "" && m.injectedRulesHash[rk] != m.knowledge.Hash {
+			if pb := m.knowledge.PromptBlock(); pb != "" {
+				sysParts = append(sysParts, pb)
+				m.pendingRulesHash = m.knowledge.Hash
+				m.pendingRulesKey = rk
+			}
 		}
 	}
+	if m.memory != nil && !isAgentSlash && m.memory.NeedsHandoff(m.activeToolID) {
+		hctx, hcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		handoff, _, _, _ := m.memory.FormatHandoff(hctx, m.activeToolID)
+		hcancel()
+		if handoff != "" {
+			sysParts = append(sysParts, handoff)
+			m.pendingHandoffTool = m.activeToolID
+		}
+	}
+	if len(sysParts) > 0 {
+		input.SystemContext = strings.Join(sysParts, "\n\n")
+	}
 
+	m.activeTurnUser = displayText
+	m.activeTurnFinal.Reset()
+	m.activeTurnLastTool = ""
 	m.streaming = true
 	m.turnStartedAt = time.Now()
 	m.header.Streaming = true
@@ -1235,11 +1484,19 @@ func (m *Model) execLocalCommand(res commands.Resolution) tea.Cmd {
 			m.streaming = false
 			m.header.Streaming = false
 		}
-		m.input.RefreshFileIndex(m.cwd)
+		if m.memory != nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			m.memory.Reset(rctx)
+			rcancel()
+			m.refreshHandoffHeader()
+		}
+		m.chat.Clear()
+		m.input.InvalidateFileIndex()
 		b := m.backend
 		gen := m.backendGen
 		cwd := m.cwd
 		return func() tea.Msg {
+			debug.FreeOSMemory()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			st, err := b.NewSession(ctx, backend.SessionOptions{CWD: cwd})
@@ -1251,6 +1508,8 @@ func (m *Model) execLocalCommand(res commands.Resolution) tea.Cmd {
 	case "all-md":
 		m.execAllMDCommand(res.Args)
 		return nil
+	case "memory":
+		return m.execMemoryCommand(res.Args)
 	case "help":
 		m.modal = ModalState{
 			Kind:      modalHelp,
@@ -1258,6 +1517,10 @@ func (m *Model) execLocalCommand(res commands.Resolution) tea.Cmd {
 		}
 		return nil
 	case "debug":
+		if strings.EqualFold(strings.TrimSpace(res.Args), "mem") {
+			m.chat.AddSystem(debugMemReport())
+			return nil
+		}
 		if m.header.DebugPath == "" {
 			m.chat.AddSystem("Debug log nonaktif. Jalankan `owl --debug` untuk mengaktifkan.")
 		} else {
@@ -1384,6 +1647,9 @@ func (m *Model) applySessionState(st backend.SessionState) {
 	}
 	if len(st.SupportedMode) > 0 {
 		m.supportedModes = st.SupportedMode
+	}
+	if m.memory != nil && m.activeToolID != "" && st.SessionID != "" {
+		m.memory.RecordSession(m.activeToolID, string(st.SessionID))
 	}
 	m.chat.SetHeader(m.header)
 }
@@ -1575,6 +1841,11 @@ func Run(_ context.Context, rc RunConfig) (retErr error) {
 	}()
 
 	model := NewModel(rc.Backend, rc)
+	defer func() {
+		if model.memory != nil && model.memoryCfg.PersistOnExit && model.memoryCfg.Enabled {
+			_ = model.memory.SaveSnapshot(model.memoryPersistDir)
+		}
+	}()
 	// Omit tea.WithMouseCellMotion() so native terminal mouse drag highlight & copy works freely.
 	// Enable xterm Alternate Scroll Mode so mouse wheel in alt-screen emits Up/Down keys for scrolling.
 	_, _ = os.Stdout.WriteString("\x1b[?1007h")
@@ -1641,13 +1912,13 @@ func (m *Model) execAllMDCommand(rawArgs string) {
 	switch sub {
 	case "reload":
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.chat.AddSystem(fmt.Sprintf("all-md dimuat ulang (%d/%d aktif, %s).", len(m.knowledge.Docs), len(m.allKnowledge.Docs), FormatByteSize(m.knowledge.TotalBytes)))
 	case "all", "on":
 		m.allMDMode = knowledge.ModeAll
 		m.saveAllMDConfig()
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.chat.AddSystem(fmt.Sprintf("all-md: All Aktif (%d file).", len(m.knowledge.Docs)))
 	case "off":
 		m.allMDMode = knowledge.ModeOff
@@ -1694,7 +1965,7 @@ func (m *Model) execAllMDCommand(rawArgs string) {
 		m.allMDSelected = map[string]bool{doc.RelPath: true}
 		m.saveAllMDConfig()
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.chat.AddSystem(fmt.Sprintf("all-md aktif hanya untuk: %s", doc.RelPath))
 	default:
 		m.chat.AddError("Subcommand /all-md tidak dikenal. Gunakan: /all-md, import <path>, delete <nama>, only <nama>, all, off, reload.")
@@ -1725,7 +1996,7 @@ func (m *Model) importAllMDPath(rawPath string) (knowledge.Doc, error) {
 		m.saveAllMDConfig()
 	}
 	m.reloadKnowledge()
-	m.injectedRulesHash = make(map[backend.SessionID]string)
+	m.injectedRulesHash = make(map[string]string)
 	return doc, nil
 }
 
@@ -1737,7 +2008,7 @@ func (m *Model) deleteAllMDDoc(doc knowledge.Doc) error {
 	delete(m.allMDSelected, doc.Name)
 	m.saveAllMDConfig()
 	m.reloadKnowledge()
-	m.injectedRulesHash = make(map[backend.SessionID]string)
+	m.injectedRulesHash = make(map[string]string)
 	return nil
 }
 
@@ -1830,7 +2101,7 @@ func (m *Model) handleAllMDModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.allMDMode = knowledge.ModeAll
 			m.saveAllMDConfig()
 			m.reloadKnowledge()
-			m.injectedRulesHash = make(map[backend.SessionID]string)
+			m.injectedRulesHash = make(map[string]string)
 			m.syncAllMDModal()
 			m.modal.AllMDNotice = fmt.Sprintf("Mode: All Aktif (%d file)", len(m.knowledge.Docs))
 			return m, nil
@@ -1853,7 +2124,7 @@ func (m *Model) handleAllMDModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.saveAllMDConfig()
 			m.reloadKnowledge()
-			m.injectedRulesHash = make(map[backend.SessionID]string)
+			m.injectedRulesHash = make(map[string]string)
 			m.syncAllMDModal()
 			m.modal.AllMDNotice = fmt.Sprintf("Mode: Pilih Manual (%d/%d aktif)", len(m.knowledge.Docs), len(m.allKnowledge.Docs))
 		}
@@ -1887,7 +2158,7 @@ func (m *Model) handleAllMDModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.saveAllMDConfig()
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.syncAllMDModal()
 		m.modal.AllMDNotice = fmt.Sprintf("%d/%d skill aktif", len(m.knowledge.Docs), len(m.allKnowledge.Docs))
 		return m, nil
@@ -1908,7 +2179,7 @@ func (m *Model) handleAllMDModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.allMDMode = knowledge.ModeAll
 		m.saveAllMDConfig()
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.syncAllMDModal()
 		m.modal.AllMDNotice = fmt.Sprintf("Mode: All Aktif (%d file)", len(m.knowledge.Docs))
 		return m, nil
@@ -1922,14 +2193,240 @@ func (m *Model) handleAllMDModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.saveAllMDConfig()
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.syncAllMDModal()
 		return m, nil
 	case "r":
 		m.reloadKnowledge()
-		m.injectedRulesHash = make(map[backend.SessionID]string)
+		m.injectedRulesHash = make(map[string]string)
 		m.syncAllMDModal()
 		m.modal.AllMDNotice = fmt.Sprintf("Dimuat ulang (%d/%d aktif)", len(m.knowledge.Docs), len(m.allKnowledge.Docs))
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) syncMemoryModal() {
+	if m.memory == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	m.modal.MemoryStats = m.memory.Stats(ctx, m.activeToolID)
+	pv, _, _, _ := m.memory.FormatHandoff(ctx, m.activeToolID)
+	m.modal.MemoryPreview = pv
+}
+
+func (m *Model) execMemoryCommand(rawArgs string) tea.Cmd {
+	if m.memory == nil {
+		m.chat.AddError("Memory store tidak tersedia.")
+		return nil
+	}
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		m.modal = ModalState{
+			Kind:          modalMemory,
+			MemorySubMode: memSubMain,
+		}
+		m.syncMemoryModal()
+		return nil
+	}
+
+	parts := strings.SplitN(trimmed, " ", 2)
+	sub := strings.ToLower(strings.TrimSpace(parts[0]))
+	arg := ""
+	if len(parts) > 1 {
+		arg = strings.TrimSpace(parts[1])
+	}
+
+	switch sub {
+	case "on":
+		m.memory.SetEnabled(true)
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Memory switch /ai-tool diaktifkan.")
+	case "off":
+		m.memory.SetEnabled(false)
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Memory switch /ai-tool dinonaktifkan.")
+	case "clear":
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		m.memory.ClearMemoryOnly(ctx)
+		cancel()
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Memori sesi dibersihkan.")
+	case "pin":
+		if arg == "" {
+			m.chat.AddError("Gunakan: /memory pin <catatan>")
+			return nil
+		}
+		if err := m.memory.Pin(arg); err != nil {
+			m.chat.AddError(err.Error())
+			return nil
+		}
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Catatan disematkan ke /memory.")
+	case "unpin":
+		idx, err := strconv.Atoi(arg)
+		if err != nil {
+			m.chat.AddError("Gunakan: /memory unpin <nomor>")
+			return nil
+		}
+		if err := m.memory.Unpin(idx); err != nil {
+			m.chat.AddError(err.Error())
+			return nil
+		}
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Catatan pin dihapus.")
+	case "goal":
+		if arg == "" {
+			m.chat.AddError("Gunakan: /memory goal <tujuan>")
+			return nil
+		}
+		m.memory.SetGoal(arg)
+		m.refreshHandoffHeader()
+		m.chat.AddSystem("Tujuan aktif diperbarui.")
+	case "preview":
+		m.modal = ModalState{
+			Kind:          modalMemory,
+			MemorySubMode: memSubPreview,
+		}
+		m.syncMemoryModal()
+	case "save":
+		if err := m.memory.SaveSnapshot(m.memoryPersistDir); err != nil {
+			m.chat.AddError("Gagal simpan snapshot memori: " + err.Error())
+			return nil
+		}
+		m.chat.AddSystem("Snapshot memori disimpan.")
+	case "compact":
+		return m.triggerMemoryCompact()
+	default:
+		m.chat.AddError("Subcommand /memory tidak dikenal. Gunakan: /memory, on, off, clear, pin <teks>, unpin <n>, goal <teks>, preview, compact, save.")
+	}
+	return nil
+}
+
+func (m *Model) triggerMemoryCompact() tea.Cmd {
+	if m.backend == nil || m.sessionID == "" {
+		m.chat.AddError("Belum ada sesi aktif untuk /memory compact.")
+		return nil
+	}
+	if m.streaming {
+		m.chat.AddSystem("Tunggu turn aktif selesai sebelum /memory compact.")
+		return nil
+	}
+	m.compactingMemory = true
+	m.compactBuf.Reset()
+	m.streaming = true
+	m.turnStartedAt = time.Now()
+	m.header.Streaming = true
+	m.chat.SetHeader(m.header)
+	m.recalcLayout()
+
+	b := m.backend
+	sid := m.sessionID
+	compactCmd := func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = b.Prompt(ctx, sid, backend.Input{
+			Text: "Ringkas keputusan arsitektur penting dan langkah berikutnya dari pekerjaan sesi ini dalam 1 kalimat singkat (maks 180 karakter) untuk catatan memori.",
+		})
+		return nil
+	}
+	return tea.Batch(compactCmd, m.spinner.Tick)
+}
+
+func (m *Model) handleMemoryModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch m.modal.MemorySubMode {
+	case memSubPreview:
+		switch key {
+		case "v", "esc", "ctrl+c", "enter":
+			m.modal.MemorySubMode = memSubMain
+			return m, nil
+		}
+		return m, nil
+
+	case memSubPinInput:
+		switch key {
+		case "esc", "ctrl+c":
+			m.modal.MemorySubMode = memSubMain
+			m.modal.MemoryPinInput = ""
+			return m, nil
+		case "enter":
+			if err := m.memory.Pin(m.modal.MemoryPinInput); err != nil {
+				m.modal.MemoryNotice = "Gagal pin: " + err.Error()
+			} else {
+				m.modal.MemoryNotice = "Catatan disematkan."
+			}
+			m.modal.MemoryPinInput = ""
+			m.modal.MemorySubMode = memSubMain
+			m.refreshHandoffHeader()
+			m.syncMemoryModal()
+			return m, nil
+		case "backspace":
+			r := []rune(m.modal.MemoryPinInput)
+			if len(r) > 0 {
+				m.modal.MemoryPinInput = string(r[:len(r)-1])
+			}
+			return m, nil
+		case "ctrl+v":
+			if m.readClipTextFn != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				txt, err := m.readClipTextFn(ctx)
+				cancel()
+				if err == nil && txt != "" {
+					clean := strings.NewReplacer("\r", "", "\n", " ").Replace(strings.TrimSpace(txt))
+					m.modal.MemoryPinInput += clean
+				}
+			}
+			return m, nil
+		default:
+			if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+				clean := strings.NewReplacer("\r", "", "\n", " ").Replace(string(msg.Runes))
+				m.modal.MemoryPinInput += clean
+			}
+			return m, nil
+		}
+	}
+
+	switch key {
+	case "esc", "ctrl+c", "enter":
+		m.modal.Close()
+		return m, nil
+	case "t":
+		if m.memory != nil {
+			m.memory.SetEnabled(!m.memory.Enabled())
+			m.refreshHandoffHeader()
+			m.syncMemoryModal()
+		}
+		return m, nil
+	case "c":
+		if m.memory != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			m.memory.ClearMemoryOnly(ctx)
+			cancel()
+			m.refreshHandoffHeader()
+			m.syncMemoryModal()
+			m.modal.MemoryNotice = "Memori dibersihkan."
+		}
+		return m, nil
+	case "p":
+		m.modal.MemorySubMode = memSubPinInput
+		m.modal.MemoryPinInput = ""
+		m.modal.MemoryNotice = ""
+		return m, nil
+	case "v":
+		m.modal.MemorySubMode = memSubPreview
+		m.syncMemoryModal()
+		return m, nil
+	case "s":
+		if m.memory != nil {
+			if err := m.memory.SaveSnapshot(m.memoryPersistDir); err != nil {
+				m.modal.MemoryNotice = "Gagal simpan: " + err.Error()
+			} else {
+				m.modal.MemoryNotice = "Snapshot disimpan."
+			}
+		}
 		return m, nil
 	}
 	return m, nil

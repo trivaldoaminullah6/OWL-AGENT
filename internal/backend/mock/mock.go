@@ -43,6 +43,7 @@ type Mock struct {
 	UsageReport *backend.Usage
 	UsageErr    error
 	PromptErr   error
+	ResumeErr   error
 	SetModeErr  error
 	CommandsVal []backend.Command
 
@@ -151,6 +152,9 @@ func (m *Mock) NewSession(_ context.Context, _ backend.SessionOptions) (backend.
 func (m *Mock) ResumeSession(_ context.Context, id backend.SessionID, _ string) (backend.SessionState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ResumeErr != nil {
+		return backend.SessionState{}, m.ResumeErr
+	}
 	m.LoadedSessID = id
 	st := m.State
 	st.SessionID = id
@@ -158,6 +162,10 @@ func (m *Mock) ResumeSession(_ context.Context, id backend.SessionID, _ string) 
 	st.Thinking = append([]string(nil), m.Thinking...)
 	st.SupportedMode = append([]backend.Mode(nil), m.Caps.SupportedModes...)
 	return st, nil
+}
+
+func (m *Mock) SilentResumeSession(ctx context.Context, id backend.SessionID, cwd string) (backend.SessionState, error) {
+	return m.ResumeSession(ctx, id, cwd)
 }
 
 func (m *Mock) ListSessions(_ context.Context) ([]backend.SessionInfo, error) {
