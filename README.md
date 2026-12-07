@@ -242,11 +242,6 @@ Selain command lokal di atas, daftar **Agent/Skill Commands** (seperti `/plan`, 
 | `Ctrl+Y` | Salin respons assistant terakhir ke clipboard. |
 | `Ctrl+C` | Tekan 1x untuk membatalkan respons yang sedang berjalan; tekan 2x untuk keluar. |
 
-### Dokumentasi Terkait
-
-- Panduan sistem aturan & skill universal: [all-md/README.md](all-md/README.md)
-- Desain Cross-Tool Switch Memory V4: [plan-version/PLAN-V4.md](plan-version/PLAN-V4.md)
-- Analisis performa, benchmark, dan penggunaan RAM: [pengoptimalan.md](pengoptimalan.md)
 
 ---
 
