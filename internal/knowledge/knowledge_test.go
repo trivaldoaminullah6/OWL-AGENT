@@ -189,3 +189,33 @@ func TestFilterActiveImportAndDelete(t *testing.T) {
 		t.Fatalf("expected deleted file to be removed")
 	}
 }
+
+func TestLoadFromDirsSignatureCache(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "01-cache.md")
+	if err := os.WriteFile(p, []byte("# Cache Rule\nV1 body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := LoadFromDirs([]string{dir})
+	b2 := LoadFromDirs([]string{dir}) // cache hit
+	if b1.Hash == "" || b2.Hash != b1.Hash || len(b2.Docs) != 1 {
+		t.Fatalf("expected matching cached bundle, got b1=%q b2=%q", b1.Hash, b2.Hash)
+	}
+
+	// Mutating returned bundle slice must not corrupt cache
+	b2.Docs[0].Title = "mutated"
+	b3 := LoadFromDirs([]string{dir})
+	if b3.Docs[0].Title != "Cache Rule" {
+		t.Fatalf("expected isolated cloned cached bundle, got %q", b3.Docs[0].Title)
+	}
+
+	// Changing file content/size invalidates cache
+	if err := os.WriteFile(p, []byte("# Cache Rule\nV2 updated body with extra bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b4 := LoadFromDirs([]string{dir})
+	if b4.Hash == b1.Hash || !strings.Contains(b4.Docs[0].Content, "V2 updated") {
+		t.Fatalf("expected cache invalidation on edit, got hash=%q content=%q", b4.Hash, b4.Docs[0].Content)
+	}
+}

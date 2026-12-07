@@ -175,6 +175,7 @@ type HeaderState struct {
 	RulesMode     string
 	RulesEnabled  bool
 	RulesDirs     []string
+	HandoffBadge  string
 	Streaming     bool
 	DebugPath     string
 	CheckingTools bool
@@ -414,7 +415,7 @@ func renderFooter(t Theme, width int, h HeaderState, scrolledUp bool, scrollPct 
 		parts = append(parts, m)
 	}
 	if h.CWD != "" {
-		parts = append(parts, shortenHome(h.CWD))
+		parts = append(parts, truncateStr(shortenHome(h.CWD), 24))
 	}
 	if h.ContextSize > 0 {
 		pct := (h.ContextUsed * 100) / h.ContextSize
@@ -425,6 +426,9 @@ func renderFooter(t Theme, width int, h HeaderState, scrolledUp bool, scrollPct 
 	}
 	if h.DebugPath != "" {
 		parts = append(parts, "debug:on")
+	}
+	if h.HandoffBadge != "" {
+		parts = append(parts, h.HandoffBadge)
 	}
 	if !h.RulesEnabled || h.RulesMode == "off" {
 		parts = append(parts, "all-md:off")

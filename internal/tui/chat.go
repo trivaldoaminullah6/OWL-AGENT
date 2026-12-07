@@ -28,36 +28,45 @@ const (
 )
 
 type chatEntry struct {
-	ID           int
-	Kind         entryKind
-	Text         string
-	ToolID       string
-	ToolName     string
-	ToolTitle    string
-	ToolStatus   string
-	ToolArgs     string
-	ToolOutput   string
-	DiffPath     string
-	DiffHunk     string
-	Streaming    bool
-	StartedAt    time.Time
-	EndedAt      time.Time
-	TurnDuration time.Duration
-	TurnTokens   *backend.TokenUsage
+	ID                int
+	Kind              entryKind
+	Text              string
+	ToolID            string
+	ToolName          string
+	ToolTitle         string
+	ToolStatus        string
+	ToolArgs          string
+	ToolOutput        string
+	DiffPath          string
+	DiffHunk          string
+	Streaming         bool
+	StartedAt         time.Time
+	EndedAt           time.Time
+	TurnDuration      time.Duration
+	TurnTokens        *backend.TokenUsage
+	final             bool
+	rendered          string
+	renderedW         int
+	renderedTheme     string
+	renderedShowBadge bool
+	renderedGroupLen  int
 }
 
 // ChatModel manages the scrollable timeline (welcome banner, prompts, processes, answers).
 type ChatModel struct {
-	vp        viewport.Model
-	entries   []chatEntry
-	nextID    int
-	width     int
-	height    int
-	cwd       string
-	theme     Theme
-	header    HeaderState
-	spinFrame string
-	mdCache   *MarkdownCache
+	vp             viewport.Model
+	entries        []chatEntry
+	nextID         int
+	width          int
+	height         int
+	cwd            string
+	theme          Theme
+	header         HeaderState
+	spinFrame      string
+	mdCache        *MarkdownCache
+	lastContentLen int
+	dirty          bool
+	refreshCount   int
 }
 
 func NewChatModel(theme Theme, width, height int) ChatModel {
@@ -92,7 +101,6 @@ func (c *ChatModel) SetSpinnerFrame(frame string) {
 		return
 	}
 	c.spinFrame = frame
-	c.refreshViewport(false)
 }
 
 func (c *ChatModel) SetSize(width, height int) {
@@ -101,6 +109,9 @@ func (c *ChatModel) SetSize(width, height int) {
 	}
 	if height < 4 {
 		height = 4
+	}
+	if c.width == width && c.height == height {
+		return
 	}
 	c.width = width
 	c.height = height
@@ -111,6 +122,9 @@ func (c *ChatModel) SetSize(width, height int) {
 }
 
 func (c *ChatModel) SetTheme(theme Theme) {
+	if c.theme.Name == theme.Name && c.theme.NoColor == theme.NoColor && c.theme.IsMono == theme.IsMono && c.theme.IsLight == theme.IsLight {
+		return
+	}
 	c.theme = theme
 	c.mdCache.Configure(theme, maxInt(20, c.width-8))
 	c.refreshViewport(false)
@@ -118,6 +132,8 @@ func (c *ChatModel) SetTheme(theme Theme) {
 
 func (c *ChatModel) Clear() {
 	c.entries = nil
+	c.lastContentLen = 0
+	c.dirty = false
 	c.mdCache.Clear()
 	c.refreshViewport(true)
 }
@@ -133,52 +149,93 @@ func (c *ChatModel) LastAssistantText() string {
 }
 
 func (c *ChatModel) AddUser(text string) {
-	c.appendEntryWithScroll(chatEntry{Kind: entryUser, Text: text}, true)
+	c.appendEntryWithScroll(chatEntry{Kind: entryUser, Text: text, final: true}, true)
 }
 
 func (c *ChatModel) AddSystem(text string) {
-	c.appendEntry(chatEntry{Kind: entrySystem, Text: text})
+	c.appendEntry(chatEntry{Kind: entrySystem, Text: text, final: true})
 }
 
 func (c *ChatModel) AddError(text string) {
-	c.appendEntry(chatEntry{Kind: entryError, Text: text})
+	c.appendEntry(chatEntry{Kind: entryError, Text: text, final: true})
+}
+
+// AddSwitchBanner inserts a visual turn separator and system switch notice while preserving chat history.
+func (c *ChatModel) AddSwitchBanner(text string) {
+	c.appendEntry(chatEntry{Kind: entrySystem, Text: "─── " + text + " ───", final: true})
 }
 
 func (c *ChatModel) AddDiff(path, hunk string) {
-	c.appendEntry(chatEntry{Kind: entryDiff, DiffPath: path, DiffHunk: hunk})
+	c.appendEntry(chatEntry{Kind: entryDiff, DiffPath: path, DiffHunk: clampDiffHunk(hunk), final: true})
 }
 
 func (c *ChatModel) AddPlan(title, plan string) {
-	c.appendEntry(chatEntry{Kind: entryPlan, ToolTitle: title, Text: plan})
+	c.appendEntry(chatEntry{Kind: entryPlan, ToolTitle: title, Text: plan, final: true})
+}
+
+func (c *ChatModel) AppendThoughtNoRefresh(text string) {
+	if n := len(c.entries); n > 0 && c.entries[n-1].Kind == entryThought && c.entries[n-1].Streaming {
+		c.entries[n-1].Text += text
+		c.entries[n-1].renderedW = 0
+		c.dirty = true
+		return
+	}
+	c.nextID++
+	c.entries = append(c.entries, chatEntry{
+		ID:        c.nextID,
+		Kind:      entryThought,
+		Text:      text,
+		Streaming: true,
+		StartedAt: time.Now(),
+	})
+	c.dirty = true
 }
 
 func (c *ChatModel) AppendThought(text string) {
-	if n := len(c.entries); n > 0 && c.entries[n-1].Kind == entryThought && c.entries[n-1].Streaming {
-		c.entries[n-1].Text += text
-		c.refreshViewport(false)
-		return
-	}
-	c.appendEntry(chatEntry{Kind: entryThought, Text: text, Streaming: true, StartedAt: time.Now()})
+	c.AppendThoughtNoRefresh(text)
+	c.Flush()
 }
 
 func (c *ChatModel) closeActiveThought() {
 	if n := len(c.entries); n > 0 && c.entries[n-1].Kind == entryThought && c.entries[n-1].Streaming {
 		c.entries[n-1].Streaming = false
+		c.entries[n-1].final = true
+		c.entries[n-1].renderedW = 0
 		if c.entries[n-1].EndedAt.IsZero() {
 			c.entries[n-1].EndedAt = time.Now()
 		}
 	}
 }
 
-func (c *ChatModel) AppendAssistant(text string) {
+func (c *ChatModel) AppendAssistantNoRefresh(text string) {
 	c.closeActiveThought()
 	if n := len(c.entries); n > 0 && c.entries[n-1].Kind == entryAssistant && c.entries[n-1].Streaming {
 		c.entries[n-1].Text += text
-		c.mdCache.Invalidate(c.entries[n-1].ID)
-		c.refreshViewport(false)
+		c.entries[n-1].renderedW = 0
+		c.dirty = true
 		return
 	}
-	c.appendEntry(chatEntry{Kind: entryAssistant, Text: text, Streaming: true, StartedAt: time.Now()})
+	c.nextID++
+	c.entries = append(c.entries, chatEntry{
+		ID:        c.nextID,
+		Kind:      entryAssistant,
+		Text:      text,
+		Streaming: true,
+		StartedAt: time.Now(),
+	})
+	c.dirty = true
+}
+
+func (c *ChatModel) AppendAssistant(text string) {
+	c.AppendAssistantNoRefresh(text)
+	c.Flush()
+}
+
+func (c *ChatModel) Flush() {
+	if !c.dirty {
+		return
+	}
+	c.refreshViewport(false)
 }
 
 func (c *ChatModel) FinishStreaming(cancelled bool) {
@@ -187,6 +244,8 @@ func (c *ChatModel) FinishStreaming(cancelled bool) {
 	for i := range c.entries {
 		if c.entries[i].Streaming {
 			c.entries[i].Streaming = false
+			c.entries[i].final = true
+			c.entries[i].renderedW = 0
 			if c.entries[i].EndedAt.IsZero() {
 				c.entries[i].EndedAt = now
 			}
@@ -197,7 +256,7 @@ func (c *ChatModel) FinishStreaming(cancelled bool) {
 	if c.finishTools(cancelled) {
 		changed = true
 	}
-	if changed {
+	if changed || c.dirty {
 		c.refreshViewport(false)
 	}
 }
@@ -217,6 +276,8 @@ func (c *ChatModel) FinishTurn(cancelled bool, elapsed time.Duration, usage *bac
 				cp := *usage
 				c.entries[i].TurnTokens = &cp
 			}
+			c.entries[i].final = true
+			c.entries[i].renderedW = 0
 			c.refreshViewport(false)
 			return
 		}
@@ -237,10 +298,15 @@ func (c *ChatModel) finishTools(cancelled bool) bool {
 		st := strings.ToLower(c.entries[i].ToolStatus)
 		if st == "" || st == "in_progress" || st == "running" || st == "pending" {
 			c.entries[i].ToolStatus = finalStatus
+			c.entries[i].final = true
+			c.entries[i].renderedW = 0
 			if c.entries[i].EndedAt.IsZero() {
 				c.entries[i].EndedAt = now
 			}
 			changed = true
+		} else if !c.entries[i].final {
+			c.entries[i].final = true
+			c.entries[i].renderedW = 0
 		}
 	}
 	return changed
@@ -248,6 +314,12 @@ func (c *ChatModel) finishTools(cancelled bool) bool {
 
 func (c *ChatModel) UpsertToolCall(id, name, title, status, args, output string) {
 	c.closeActiveThought()
+	if title == "" && len(args) > maxToolArgsBytes {
+		title = toolDetailSummary(chatEntry{ToolArgs: args})
+	}
+	args = clampArgs(args)
+	output = clampOutput(output)
+
 	for i := len(c.entries) - 1; i >= 0; i-- {
 		if c.entries[i].Kind == entryTool && c.entries[i].ToolID == id && id != "" {
 			if name != "" {
@@ -258,8 +330,13 @@ func (c *ChatModel) UpsertToolCall(id, name, title, status, args, output string)
 			}
 			if status != "" {
 				c.entries[i].ToolStatus = status
-				if isTerminalToolStatus(status) && c.entries[i].EndedAt.IsZero() {
-					c.entries[i].EndedAt = time.Now()
+				if isTerminalToolStatus(status) {
+					c.entries[i].final = true
+					if c.entries[i].EndedAt.IsZero() {
+						c.entries[i].EndedAt = time.Now()
+					}
+				} else {
+					c.entries[i].final = false
 				}
 			}
 			if args != "" {
@@ -268,12 +345,14 @@ func (c *ChatModel) UpsertToolCall(id, name, title, status, args, output string)
 			if output != "" {
 				c.entries[i].ToolOutput = output
 			}
+			c.invalidateProcessGroupCache(i)
 			c.refreshViewport(false)
 			return
 		}
 	}
 	var endedAt time.Time
-	if isTerminalToolStatus(status) {
+	isFinal := isTerminalToolStatus(status)
+	if isFinal {
 		endedAt = time.Now()
 	}
 	c.appendEntry(chatEntry{
@@ -286,7 +365,18 @@ func (c *ChatModel) UpsertToolCall(id, name, title, status, args, output string)
 		ToolOutput: output,
 		StartedAt:  time.Now(),
 		EndedAt:    endedAt,
+		final:      isFinal,
 	})
+}
+
+func (c *ChatModel) invalidateProcessGroupCache(idx int) {
+	if idx < 0 || idx >= len(c.entries) {
+		return
+	}
+	c.entries[idx].renderedW = 0
+	for k := idx; k >= 0 && isProcessKind(c.entries[k].Kind); k-- {
+		c.entries[k].renderedW = 0
+	}
 }
 
 func isTerminalToolStatus(status string) bool {
@@ -349,6 +439,8 @@ func (c *ChatModel) refreshViewport(forceBottom bool) {
 	wasBottom := c.vp.AtBottom()
 	content := c.renderEntries()
 	c.vp.SetContent(content)
+	c.dirty = false
+	c.refreshCount++
 	if forceBottom || wasBottom {
 		c.vp.GotoBottom()
 	}
@@ -358,6 +450,18 @@ func isProcessKind(k entryKind) bool {
 	return k == entryThought || k == entryTool || k == entryDiff || k == entryPlan
 }
 
+func groupIsFinal(group []chatEntry) bool {
+	for i := range group {
+		if !group[i].final || group[i].Streaming {
+			return false
+		}
+		if group[i].Kind == entryTool && !isTerminalToolStatus(group[i].ToolStatus) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *ChatModel) renderEntries() string {
 	wrapWidth := c.width - 6
 	if wrapWidth < 20 {
@@ -365,9 +469,13 @@ func (c *ChatModel) renderEntries() string {
 	}
 
 	var b strings.Builder
+	if c.lastContentLen > 0 {
+		b.Grow(c.lastContentLen)
+	}
 	if c.header.NoReadyTool {
 		b.WriteString(indentBlock(renderManualInstallBanner(c.theme, c.width, c.header), "  "))
 		if len(c.entries) == 0 {
+			c.lastContentLen = b.Len()
 			return b.String()
 		}
 	} else {
@@ -375,6 +483,7 @@ func (c *ChatModel) renderEntries() string {
 		if len(c.entries) == 0 {
 			b.WriteString("\n\n")
 			b.WriteString("  " + c.theme.DimText.Render("Ketik prompt di bawah atau '/' untuk daftar command."))
+			c.lastContentLen = b.Len()
 			return b.String()
 		}
 	}
@@ -389,7 +498,23 @@ func (c *ChatModel) renderEntries() string {
 			for j < len(c.entries) && isProcessKind(c.entries[j].Kind) {
 				j++
 			}
-			rendered := c.renderProcessGroup(c.entries[i:j], wrapWidth)
+			groupLen := j - i
+			head := &c.entries[i]
+			allFinal := groupIsFinal(c.entries[i:j])
+
+			var rendered string
+			if allFinal && head.renderedW == c.width && head.renderedTheme == c.theme.Name && head.renderedGroupLen == groupLen && head.rendered != "" {
+				rendered = head.rendered
+			} else {
+				rendered = c.renderProcessGroup(c.entries[i:j], wrapWidth)
+				if allFinal {
+					head.rendered = rendered
+					head.renderedW = c.width
+					head.renderedTheme = c.theme.Name
+					head.renderedGroupLen = groupLen
+				}
+			}
+
 			i = j - 1
 			if rendered == "" {
 				continue
@@ -405,11 +530,25 @@ func (c *ChatModel) renderEntries() string {
 			continue
 		}
 
-		rendered := c.renderSingleEntry(e, wrapWidth, hasPrev, prevKind)
+		ep := &c.entries[i]
+		showBadge := !hasPrev || prevKind != entryAssistant
+		var rendered string
+		if ep.final && ep.renderedW == c.width && ep.renderedTheme == c.theme.Name && (ep.Kind != entryAssistant || ep.renderedShowBadge == showBadge) && ep.rendered != "" {
+			rendered = ep.rendered
+		} else {
+			rendered = c.renderSingleEntry(*ep, wrapWidth, hasPrev, prevKind)
+			if ep.final {
+				ep.rendered = rendered
+				ep.renderedW = c.width
+				ep.renderedTheme = c.theme.Name
+				ep.renderedShowBadge = showBadge
+			}
+		}
+
 		if rendered == "" {
 			continue
 		}
-		if e.Kind == entryUser && hasPrev {
+		if ep.Kind == entryUser && hasPrev {
 			divW := c.width - 6
 			if divW < 20 {
 				divW = 20
@@ -419,9 +558,10 @@ func (c *ChatModel) renderEntries() string {
 		}
 		b.WriteString("\n\n")
 		b.WriteString(rendered)
-		prevKind = e.Kind
+		prevKind = ep.Kind
 		hasPrev = true
 	}
+	c.lastContentLen = b.Len()
 	return b.String()
 }
 
@@ -462,7 +602,7 @@ func (c *ChatModel) renderAssistantEntry(e chatEntry, wrapWidth int, showBadge b
 			body += c.theme.ProcessRunning.Render("▍")
 		}
 	} else {
-		body = c.mdCache.Render(e.ID, e.Text)
+		body = c.mdCache.RenderOnce(e.Text)
 	}
 
 	var out []string
@@ -541,7 +681,7 @@ func (c *ChatModel) renderProcessGroup(group []chatEntry, wrapWidth int) string 
 	if active {
 		head = fmt.Sprintf("    %s %s %s",
 			c.theme.ProcessBorder.Render("╭─"),
-			c.theme.ProcessRunning.Render(c.spinFrame),
+			c.theme.ProcessRunning.Render("◌"),
 			c.theme.DimText.Render("Proses · "+stepWord))
 	} else {
 		label := "Proses · " + stepWord
@@ -589,7 +729,7 @@ func (c *ChatModel) renderThoughtEntry(e chatEntry, wrapWidth int) string {
 		return ""
 	}
 	if e.Streaming {
-		icon := c.theme.ProcessRunning.Render(c.spinFrame)
+		icon := c.theme.ProcessRunning.Render("◌")
 		header := icon + " " + c.theme.ProcessLabel.Render("Thinking")
 		if txt == "" {
 			return header
@@ -625,7 +765,7 @@ func (c *ChatModel) renderToolEntry(e chatEntry, wrapWidth int) string {
 	var icon string
 	switch st {
 	case "", "in_progress", "running":
-		icon = c.theme.ProcessRunning.Render(c.spinFrame)
+		icon = c.theme.ProcessRunning.Render("◌")
 	case "pending":
 		icon = c.theme.ProcessPending.Render("◌")
 	case "completed", "done", "succeeded":

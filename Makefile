@@ -1,10 +1,14 @@
 BINARY := owl
 INSTALL_DIR := $(HOME)/.local/bin
+LDFLAGS_X := -X owl-agent/internal/knowledge.DefaultRepoDir=$(CURDIR)/all-md
 
-.PHONY: build install test test-race vet clean capture
+.PHONY: build build-debug install test test-race vet clean capture
 
 build:
-	go build -ldflags "-X owl-agent/internal/knowledge.DefaultRepoDir=$(CURDIR)/all-md" -o bin/$(BINARY) ./cmd/owl
+	go build -trimpath -ldflags="-s -w $(LDFLAGS_X)" -o bin/$(BINARY) ./cmd/owl
+
+build-debug:
+	go build -tags owldebug -ldflags="$(LDFLAGS_X)" -o bin/$(BINARY)-debug ./cmd/owl
 
 install: build
 	mkdir -p $(INSTALL_DIR)

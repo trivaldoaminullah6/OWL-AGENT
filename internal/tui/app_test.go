@@ -16,6 +16,7 @@ import (
 	"owl-agent/internal/backend/mock"
 	"owl-agent/internal/config"
 	"owl-agent/internal/detect"
+	"owl-agent/internal/memory"
 )
 
 func newTestModel(b *mock.Mock) Model {
@@ -52,6 +53,7 @@ func TestModelStreamingAndResize(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
 	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "# Hello "}})
 	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "**OWL**"}})
+	m.Update(FlushChatMsg{})
 	if !strings.Contains(m.View(), "# Hello **OWL**") {
 		t.Fatalf("expected raw streaming text in view")
 	}
@@ -308,10 +310,13 @@ func TestMonochromeThemeAndGlamour(t *testing.T) {
 	}
 
 	mcDark := NewMarkdownCache(dark, 80)
-	if mcDark.renderer == nil {
-		t.Fatalf("expected non-nil glamour renderer for mono-dark theme")
+	if mcDark.renderer != nil {
+		t.Fatalf("expected nil glamour renderer before first Render (lazy init)")
 	}
 	outDark := mcDark.Render(1, "# Title\n\nSome **bold** and `code`.")
+	if mcDark.renderer == nil {
+		t.Fatalf("expected non-nil glamour renderer after first Render for mono-dark theme")
+	}
 	if !strings.Contains(outDark, "Title") || !strings.Contains(outDark, "bold") {
 		t.Fatalf("unexpected mono-dark markdown render output: %q", outDark)
 	}
@@ -321,10 +326,10 @@ func TestMonochromeThemeAndGlamour(t *testing.T) {
 		t.Fatalf("expected light theme IsMono=true and IsLight=true")
 	}
 	mcLight := NewMarkdownCache(light, 80)
-	if mcLight.renderer == nil {
-		t.Fatalf("expected non-nil glamour renderer for mono-light theme")
-	}
 	outLight := mcLight.Render(1, "# Heading\n\nHello **world**.")
+	if mcLight.renderer == nil {
+		t.Fatalf("expected non-nil glamour renderer after Render for mono-light theme")
+	}
 	if !strings.Contains(outLight, "Heading") || !strings.Contains(outLight, "world") {
 		t.Fatalf("unexpected mono-light markdown render output: %q", outLight)
 	}
@@ -1094,5 +1099,174 @@ func TestAllMdKnowledgeInjectionAndRulesModal(t *testing.T) {
 	m.dispatchSubmit(submitAction{Submitted: true, Text: "/all-md delete 03-subcmd.md"})
 	if len(m.allKnowledge.Docs) != 1 {
 		t.Fatalf("expected 1 doc after /all-md delete subcommand, got %d", len(m.allKnowledge.Docs))
+	}
+}
+
+func TestCrossToolSwitchMemoryFullAndDelta(t *testing.T) {
+	ws := t.TempDir()
+	allMdDir := filepath.Join(ws, "all-md")
+	if err := os.MkdirAll(allMdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allMdDir, "01-rule.md"), []byte("# Rule\nVerifikasi fakta."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	persistDir := filepath.Join(t.TempDir(), "handoff")
+
+	bAgy := mock.New()
+	bAgy.ToolID = "antigravity"
+	bAgy.ToolName = "antigravity-cli"
+	bAgy.State.SessionID = "agy-1"
+
+	bClaude := mock.New()
+	bClaude.ToolID = "claude"
+	bClaude.ToolName = "claude-cli"
+	bClaude.State.SessionID = "claude-1"
+
+	var resumedIDs []backend.SessionID
+	memCfg := memory.Config{
+		Enabled:                  true,
+		MaxHandoffBytes:          8192,
+		PreserveChatViewOnSwitch: true,
+		PersistOnExit:            false,
+		PersistTTLDays:           7,
+		UseGit:                   false,
+		ResumeNative:             true,
+	}
+
+	m := NewModel(bAgy, RunConfig{
+		Version:          "0.1.0",
+		CWD:              ws,
+		NoColor:          true,
+		Config:           config.Config{Theme: "dark"},
+		MemoryConfig:     memCfg,
+		MemoryPersistDir: persistDir,
+		InitialSession:   &bAgy.State,
+		SwitchBackendFactory: func(_ context.Context, toolID string, resumeID backend.SessionID, silent bool) (backend.Backend, backend.SessionState, bool, string, error) {
+			resumedIDs = append(resumedIDs, resumeID)
+			if toolID == "claude" {
+				return bClaude, bClaude.State, false, "", nil
+			}
+			// Returning to antigravity resumes native agy-1 silently
+			bAgy2 := mock.New()
+			bAgy2.ToolID = "antigravity"
+			bAgy2.ToolName = "antigravity-cli"
+			bAgy2.State.SessionID = resumeID
+			return bAgy2, bAgy2.State, resumeID != "", "", nil
+		},
+	})
+	m.saveConfigFn = func(string, config.Config) error { return nil }
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 36})
+
+	// 1. Two turns + DiffEvent + PlanEvent on antigravity
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "bangun fitur handoff"}))
+	m.Update(BackendEventMsg{Event: backend.PlanEvent{Items: []backend.PlanItem{
+		{Text: "Buat memory.Store", Status: "done"},
+		{Text: "Tes switch ke claude", Status: "in_progress"},
+	}}})
+	m.Update(BackendEventMsg{Event: backend.DiffEvent{Path: "internal/memory/store.go", Hunk: "@@ new file @@\n+package memory"}})
+	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "Store siap. Langkah berikutnya: switch ke claude."}})
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "end_turn"}})
+
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "cek detail store"}))
+	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "Semua field sudah lengkap."}})
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "end_turn"}})
+
+	// 2. Switch to claude (fresh session -> full handoff)
+	m.Update(m.switchBackendCmd("claude")())
+	if m.activeToolID != "claude" {
+		t.Fatalf("expected activeToolID=claude, got %q", m.activeToolID)
+	}
+	viewAfterSwitch := m.View()
+	if !strings.Contains(viewAfterSwitch, "bangun fitur handoff") || !strings.Contains(viewAfterSwitch, "handoff:full") {
+		t.Fatalf("expected preserved chat view + handoff:full footer badge:\n%s", viewAfterSwitch)
+	}
+
+	// 3. Prompt #1 on claude injects <owl_knowledge_rules> + <owl_handoff_memory mode="full">
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "lanjutkan di claude"}))
+	if !strings.Contains(bClaude.LastInput.SystemContext, "<owl_knowledge_rules>") ||
+		!strings.Contains(bClaude.LastInput.SystemContext, `<owl_handoff_memory mode="full"`) ||
+		!strings.Contains(bClaude.LastInput.SystemContext, "Buat memory.Store") ||
+		!strings.Contains(bClaude.LastInput.SystemContext, "internal/memory/store.go") {
+		t.Fatalf("expected all-md + full handoff in claude prompt #1 SystemContext:\n%s", bClaude.LastInput.SystemContext)
+	}
+	if strings.Contains(m.chat.View(), "<owl_handoff_memory") {
+		t.Fatalf("user chat view must not display raw XML handoff")
+	}
+
+	// Cancelled TurnEnd must keep handoff pending for the next prompt!
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "cancelled"}})
+	bClaude.LastInput = backend.Input{}
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "coba lagi setelah cancel"}))
+	if !strings.Contains(bClaude.LastInput.SystemContext, `<owl_handoff_memory mode="full"`) {
+		t.Fatalf("expected handoff retried after cancelled TurnEnd, got:\n%s", bClaude.LastInput.SystemContext)
+	}
+	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "Dipahami, lanjut di claude."}})
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "end_turn"}})
+
+	// 4. Prompt #2 on claude omits <owl_handoff_memory>
+	bClaude.LastInput = backend.Input{}
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "turn kedua claude"}))
+	if strings.Contains(bClaude.LastInput.SystemContext, "<owl_handoff_memory") {
+		t.Fatalf("expected no duplicate handoff on claude prompt #2, got:\n%s", bClaude.LastInput.SystemContext)
+	}
+	m.Update(BackendEventMsg{Event: backend.TextDelta{Text: "Progress claude selesai."}})
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "end_turn"}})
+
+	// 5. Switch back to antigravity with native resume -> mode="delta"
+	swMsg := m.switchBackendCmd("antigravity")().(BackendSwitchedMsg)
+	m.Update(swMsg)
+	if len(resumedIDs) < 2 || resumedIDs[1] != "agy-1" || !swMsg.ResumedNative {
+		t.Fatalf("expected native resume of agy-1, resumedIDs=%+v msg=%+v", resumedIDs, swMsg)
+	}
+	bAgyResumed := swMsg.Backend.(*mock.Mock)
+	runBatchCmd(m.dispatchSubmit(submitAction{Submitted: true, Text: "cek progres dari claude"}))
+	if !strings.Contains(bAgyResumed.LastInput.SystemContext, `<owl_handoff_memory mode="delta"`) {
+		t.Fatalf("expected delta handoff on resumed antigravity:\n%s", bAgyResumed.LastInput.SystemContext)
+	}
+	if strings.Contains(bAgyResumed.LastInput.SystemContext, "<owl_knowledge_rules>") {
+		t.Fatalf("unchanged all-md should not be re-injected on resumed session:\n%s", bAgyResumed.LastInput.SystemContext)
+	}
+	if strings.Contains(bAgyResumed.LastInput.SystemContext, "cek detail store") || !strings.Contains(bAgyResumed.LastInput.SystemContext, "turn kedua claude") {
+		t.Fatalf("expected delta to contain only claude turns, not old agy turn:\n%s", bAgyResumed.LastInput.SystemContext)
+	}
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{StopReason: "end_turn"}})
+
+	// 6. /memory modal, pin, preview, toggle, /memory goal, /clear
+	m.dispatchSubmit(submitAction{Submitted: true, Text: "/memory"})
+	if m.modal.Kind != modalMemory || !strings.Contains(m.View(), "Cross-Tool Switch Memory") {
+		t.Fatalf("expected modalMemory active:\n%s", m.View())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	for _, r := range "Pin penting" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if !strings.Contains(m.View(), "Preview Handoff Payload") {
+		t.Fatalf("expected memory preview view:\n%s", m.View())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if m.memory.Enabled() {
+		t.Fatal("expected memory toggled off via 't'")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	m.dispatchSubmit(submitAction{Submitted: true, Text: "/memory goal Tujuan Baru"})
+	if m.memory.Goal() != "Tujuan Baru" {
+		t.Fatalf("expected /memory goal updated, got %q", m.memory.Goal())
+	}
+
+	ccmd := m.dispatchSubmit(submitAction{Submitted: true, Text: "/clear"})
+	m.Update(ccmd())
+	if m.memory.Goal() != "" || m.memory.NeedsHandoff("claude") {
+		t.Fatalf("expected /clear to reset memory")
+	}
+
+	if _, err := os.Stat(persistDir); !os.IsNotExist(err) {
+		t.Fatalf("expected 0 persist files when PersistOnExit=false")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"owl-agent/internal/commands"
 	"owl-agent/internal/detect"
 	"owl-agent/internal/knowledge"
+	"owl-agent/internal/memory"
 )
 
 type modalKind int
@@ -27,12 +28,19 @@ const (
 	modalTheme
 	modalHelp
 	modalAllMD
+	modalMemory
 )
 
 const (
 	allMDSubList = iota
 	allMDSubImport
 	allMDSubConfirmDelete
+)
+
+const (
+	memSubMain = iota
+	memSubPreview
+	memSubPinInput
 )
 
 type modelChoiceItem struct {
@@ -67,6 +75,11 @@ type ModalState struct {
 	AllMDImportInput string
 	AllMDDeleteIdx   int
 	AllMDNotice      string
+	MemorySubMode    int
+	MemoryStats      memory.StoreStats
+	MemoryPreview    string
+	MemoryPinInput   string
+	MemoryNotice     string
 }
 
 func (m *ModalState) Active() bool {
@@ -236,6 +249,8 @@ func (m *ModalState) View(t Theme, width int) string {
 		body = m.viewHelp(t, boxW-6)
 	case modalAllMD:
 		body = m.viewAllMD(t, boxW-6)
+	case modalMemory:
+		body = m.viewMemory(t, boxW-6)
 	}
 	return t.ModalBox.Width(boxW).Render(body)
 }
@@ -680,6 +695,129 @@ func (m *ModalState) viewAllMD(t Theme, w int) string {
 	}
 
 	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter pilih · Space toggle · i import · d hapus · t on/off · r reload · Esc tutup"))
+	return b.String()
+}
+
+func (m *ModalState) viewMemory(t Theme, w int) string {
+	var b strings.Builder
+	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(t.Accent).Render("Cross-Tool Switch Memory (/memory)"))
+	b.WriteString("\n\n")
+
+	st := m.MemoryStats
+	status := "aktif"
+	if !st.Enabled {
+		status = "nonaktif"
+	}
+	src := st.WorkspaceSource
+	if src == "" {
+		src = "event"
+	}
+	headerInfo := fmt.Sprintf("Status: %s · Workspace: %s · Turn: %d", status, src, st.TotalTurns)
+	if st.NextPayloadSize > 0 {
+		approxTok := (st.NextPayloadSize + 3) / 4
+		headerInfo += fmt.Sprintf(" · Next: %s (~%s / ~%d tok)", st.NextMode, FormatByteSize(st.NextPayloadSize), approxTok)
+	}
+	b.WriteString(truncateStr(headerInfo, w) + "\n")
+
+	if m.MemoryNotice != "" {
+		b.WriteString("\n" + lipgloss.NewStyle().Foreground(t.Warning).Render("• "+truncateStr(m.MemoryNotice, w-4)) + "\n")
+	}
+	b.WriteByte('\n')
+
+	switch m.MemorySubMode {
+	case memSubPreview:
+		b.WriteString(t.ProcessLabel.Render("Preview Handoff Payload:") + "\n\n")
+		pv := strings.TrimSpace(m.MemoryPreview)
+		if pv == "" {
+			b.WriteString(t.DimText.Render("(kosong — belum ada delta/konteks untuk dikirim)") + "\n")
+		} else {
+			lines := strings.Split(pv, "\n")
+			maxShow := 16
+			if len(lines) > maxShow {
+				lines = append(lines[:maxShow], fmt.Sprintf("... (+%d baris lagi)", len(lines)-maxShow))
+			}
+			for _, l := range lines {
+				b.WriteString(truncateStr(l, w) + "\n")
+			}
+		}
+		b.WriteString("\n" + t.DimText.Render("v / Esc kembali"))
+		return b.String()
+
+	case memSubPinInput:
+		b.WriteString(t.ProcessLabel.Render("Pin Catatan Penting (maks 5):") + "\n\n")
+		b.WriteString(fmt.Sprintf("Catatan: ❯ %s▍\n", m.MemoryPinInput))
+		b.WriteString("\n" + t.DimText.Render("Enter simpan · Ctrl+V paste · Esc batal"))
+		return b.String()
+	}
+
+	if len(st.ToolLags) > 0 {
+		b.WriteString(t.ProcessLabel.Render("Status per Tool:") + "\n")
+		for _, tl := range st.ToolLags {
+			state := "up-to-date"
+			if !tl.UpToDate {
+				state = fmt.Sprintf("tertinggal %d turn", tl.TurnsLag)
+			}
+			b.WriteString("  • " + truncateStr(fmt.Sprintf("%s: %s", tl.ToolID, state), w-6) + "\n")
+		}
+		b.WriteByte('\n')
+	}
+
+	if st.Goal != "" {
+		b.WriteString(t.ProcessLabel.Render("Tujuan Aktif: ") + truncateStr(st.Goal, maxInt(16, w-15)) + "\n")
+	}
+	if len(st.Pinned) > 0 {
+		b.WriteString(t.ProcessLabel.Render(fmt.Sprintf("Pin (%d):", len(st.Pinned))) + "\n")
+		for i, p := range st.Pinned {
+			b.WriteString(fmt.Sprintf("  %d. %s\n", i+1, truncateStr(p, w-6)))
+		}
+	}
+	if len(st.Plan) > 0 {
+		b.WriteString(t.ProcessLabel.Render(fmt.Sprintf("Rencana (%d):", len(st.Plan))) + "\n")
+		maxP := 5
+		if len(st.Plan) < maxP {
+			maxP = len(st.Plan)
+		}
+		for i := 0; i < maxP; i++ {
+			it := st.Plan[i]
+			box := "[ ]"
+			if it.Status == "done" {
+				box = "[x]"
+			} else if it.Status == "in_progress" {
+				box = "[~]"
+			}
+			b.WriteString("  " + box + " " + truncateStr(it.Text, w-8) + "\n")
+		}
+	}
+	if len(st.Delta.Stat) > 0 || len(st.Delta.NewFiles) > 0 {
+		b.WriteString(t.ProcessLabel.Render(fmt.Sprintf("Perubahan Workspace (%d file):", len(st.Delta.Stat)+len(st.Delta.NewFiles))) + "\n")
+		shown := 0
+		for _, fs := range st.Delta.Stat {
+			if shown >= 4 {
+				break
+			}
+			b.WriteString(fmt.Sprintf("  • %s +%d/-%d\n", truncateStr(fs.Path, w-18), fs.Added, fs.Removed))
+			shown++
+		}
+		for _, nf := range st.Delta.NewFiles {
+			if shown >= 4 {
+				break
+			}
+			b.WriteString("  • baru: " + truncateStr(nf, w-12) + "\n")
+			shown++
+		}
+	}
+	if len(st.RecentTurns) > 0 {
+		b.WriteString(t.ProcessLabel.Render(fmt.Sprintf("Turn Terakhir (%d):", len(st.RecentTurns))) + "\n")
+		start := len(st.RecentTurns) - 3
+		if start < 0 {
+			start = 0
+		}
+		for _, td := range st.RecentTurns[start:] {
+			b.WriteString("  " + truncateStr(fmt.Sprintf("#%d [%s] %s", td.Index, td.ToolID, td.User), w-4) + "\n")
+		}
+	}
+
+	b.WriteString("\n" + t.DimText.Render("t toggle · p pin · v preview · c clear · s save · Esc tutup"))
 	return b.String()
 }
 

@@ -4,12 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 
+	"owl-agent/internal/backend"
 	"owl-agent/internal/debuglog"
 )
+
+var ErrLineTooLong = backend.ErrLineTooLong
+
+const MaxLineBytes = backend.MaxLineBytes
 
 // Transport handles line-delimited JSON-RPC (NDJSON) over stdio pipes.
 // It uses bufio.Reader.ReadBytes('\n') rather than bufio.Scanner to support
@@ -33,7 +39,13 @@ func NewTransport(r io.Reader, w io.Writer, log *debuglog.Logger) *Transport {
 // ReadMessage reads and decodes the next non-empty JSON-RPC message line.
 func (t *Transport) ReadMessage() (*RPCMessage, error) {
 	for {
-		line, err := t.r.ReadBytes('\n')
+		line, err := backend.ReadLimitedLine(t.r, MaxLineBytes)
+		if errors.Is(err, ErrLineTooLong) {
+			if t.log != nil {
+				t.log.Log("WARN", err.Error())
+			}
+			return nil, ErrLineTooLong
+		}
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			if t.log != nil {

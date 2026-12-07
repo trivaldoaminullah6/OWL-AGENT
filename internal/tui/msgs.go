@@ -62,10 +62,17 @@ type ToolsDetectedMsg struct {
 
 // BackendSwitchedMsg reports completion of spawning & initializing a backend on startup or /ai-tool.
 type BackendSwitchedMsg struct {
-	Backend backend.Backend
-	State   backend.SessionState
-	ToolID  string
-	Warning string
+	Backend       backend.Backend
+	State         backend.SessionState
+	ToolID        string
+	ResumedNative bool
+	Warning       string
+	Err           error
+}
+
+// MemoryCompactDoneMsg reports completion of manual /memory compact.
+type MemoryCompactDoneMsg struct {
+	Summary string
 	Err     error
 }
 
@@ -77,4 +84,13 @@ type QuitTimeoutMsg struct {
 // ErrMsg reports an asynchronous operational error to the TUI.
 type ErrMsg struct {
 	Err error
+}
+
+// FlushChatMsg triggers throttled viewport flushing during active streaming.
+type FlushChatMsg struct{}
+
+// FileIndexReadyMsg delivers a lazily built workspace @file index.
+type FileIndexReadyMsg struct {
+	Root  string
+	Index *FileIndex
 }

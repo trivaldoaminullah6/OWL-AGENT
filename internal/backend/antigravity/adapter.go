@@ -192,6 +192,19 @@ func (a *Adapter) ResumeSession(ctx context.Context, id backend.SessionID, cwd s
 	return a.recordSessionResult(sr), nil
 }
 
+// SilentResumeSession attaches to an existing ACP session without replaying chat history.
+func (a *Adapter) SilentResumeSession(ctx context.Context, id backend.SessionID, cwd string) (backend.SessionState, error) {
+	c, err := a.getClient()
+	if err != nil {
+		return backend.SessionState{}, err
+	}
+	sr, err := c.ResumeSession(ctx, string(id), cwd)
+	if err != nil {
+		return backend.SessionState{}, err
+	}
+	return a.recordSessionResult(sr), nil
+}
+
 func (a *Adapter) ListSessions(ctx context.Context) ([]backend.SessionInfo, error) {
 	c, err := a.getClient()
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // DefaultRepoDir can be set at build time via -ldflags to point to Owl-Agent's all-md directory.
@@ -105,9 +106,117 @@ func Load(cwd, explicitDir string) Bundle {
 	return LoadFromDirs(DiscoverDirs(cwd, explicitDir))
 }
 
+type fileSig struct {
+	Path  string
+	Size  int64
+	MTime int64
+}
+
+var (
+	loadCacheMu     sync.Mutex
+	cachedDirs      []string
+	cachedSigs      []fileSig
+	cachedBundle    Bundle
+	hasCachedBundle bool
+)
+
+func collectFileSigs(dirs []string) []fileSig {
+	var sigs []fileSig
+	for _, dir := range dirs {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, werr error) error {
+			if werr != nil || path == dir {
+				return nil
+			}
+			name := d.Name()
+			if strings.HasPrefix(name, ".") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.EqualFold(filepath.Ext(name), ".md") || strings.EqualFold(name, "README.md") {
+				return nil
+			}
+			fi, ierr := d.Info()
+			if ierr != nil {
+				return nil
+			}
+			sigs = append(sigs, fileSig{
+				Path:  path,
+				Size:  fi.Size(),
+				MTime: fi.ModTime().UnixNano(),
+			})
+			return nil
+		})
+	}
+	return sigs
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalFileSigs(a, b []fileSig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneBundle(src Bundle) Bundle {
+	out := src
+	out.Dirs = append([]string(nil), src.Dirs...)
+	out.Docs = append([]Doc(nil), src.Docs...)
+	out.Warnings = append([]string(nil), src.Warnings...)
+	return out
+}
+
 // LoadFromDirs loads, merges, and hashes markdown rules from the given ordered directories.
 // Later directories override earlier ones when RelPath matches.
 func LoadFromDirs(dirs []string) Bundle {
+	sigs := collectFileSigs(dirs)
+
+	loadCacheMu.Lock()
+	if hasCachedBundle && equalStrings(dirs, cachedDirs) && equalFileSigs(sigs, cachedSigs) {
+		hit := cloneBundle(cachedBundle)
+		loadCacheMu.Unlock()
+		return hit
+	}
+	loadCacheMu.Unlock()
+
+	b := loadFromDirsUncached(dirs)
+
+	loadCacheMu.Lock()
+	cachedDirs = append([]string(nil), dirs...)
+	cachedSigs = sigs
+	cachedBundle = cloneBundle(b)
+	hasCachedBundle = true
+	loadCacheMu.Unlock()
+
+	return b
+}
+
+func loadFromDirsUncached(dirs []string) Bundle {
 	b := Bundle{
 		Dirs: append([]string(nil), dirs...),
 	}

@@ -297,6 +297,11 @@ func (a *Adapter) ResumeSession(ctx context.Context, id backend.SessionID, cwd s
 	return a.snapshotState(), nil
 }
 
+// SilentResumeSession resumes a Claude session via --resume without replaying history.
+func (a *Adapter) SilentResumeSession(ctx context.Context, id backend.SessionID, cwd string) (backend.SessionState, error) {
+	return a.ResumeSession(ctx, id, cwd)
+}
+
 func (a *Adapter) ListSessions(_ context.Context) ([]backend.SessionInfo, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -645,11 +650,14 @@ func (a *Adapter) writeJSON(v any) error {
 func (a *Adapter) readStderrLoop(r io.Reader, log *debuglog.Logger) {
 	br := bufio.NewReaderSize(r, 16*1024)
 	for {
-		line, err := br.ReadString('\n')
-		if trimmed := strings.TrimSpace(line); trimmed != "" && log != nil {
+		line, err := backend.ReadLimitedLine(br, 1<<20)
+		if trimmed := strings.TrimSpace(string(line)); trimmed != "" && log != nil {
 			log.Log("STDERR", trimmed)
 		}
 		if err != nil {
+			if errors.Is(err, backend.ErrLineTooLong) {
+				continue
+			}
 			return
 		}
 	}
@@ -659,7 +667,14 @@ func (a *Adapter) readStdoutLoop(ph *procHandle, r io.Reader, log *debuglog.Logg
 	defer close(ph.readerDone)
 	br := bufio.NewReaderSize(r, 64*1024)
 	for {
-		raw, err := br.ReadBytes('\n')
+		raw, err := backend.ReadLimitedLine(br, backend.MaxLineBytes)
+		if errors.Is(err, backend.ErrLineTooLong) {
+			if log != nil {
+				log.Log("WARN", err.Error())
+			}
+			a.emit(backend.ErrorEvent{Kind: backend.ErrorProtocol, Err: err})
+			continue
+		}
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) > 0 {
 			if log != nil {
@@ -878,6 +893,11 @@ func (a *Adapter) handleAssistantMessage(env *rawEnvelope) {
 				de.SessionID = sid
 				a.emit(de)
 			}
+			if strings.EqualFold(bl.Name, "TodoWrite") {
+				if items := parseClaudeTodoWrite(bl.Input); len(items) > 0 {
+					a.emit(backend.PlanEvent{SessionID: sid, Items: items})
+				}
+			}
 		}
 	}
 }
@@ -1044,4 +1064,39 @@ func newUUID() string {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func parseClaudeTodoWrite(raw json.RawMessage) []backend.PlanItem {
+	if len(raw) == 0 {
+		return nil
+	}
+	var parsed struct {
+		Todos []struct {
+			Content string `json:"content"`
+			Text    string `json:"text"`
+			Status  string `json:"status"`
+		} `json:"todos"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Todos) == 0 {
+		return nil
+	}
+	items := make([]backend.PlanItem, 0, len(parsed.Todos))
+	for _, t := range parsed.Todos {
+		txt := strings.TrimSpace(t.Content)
+		if txt == "" {
+			txt = strings.TrimSpace(t.Text)
+		}
+		if txt == "" {
+			continue
+		}
+		st := "pending"
+		switch strings.ToLower(strings.TrimSpace(t.Status)) {
+		case "completed", "done":
+			st = "done"
+		case "in_progress", "running", "active":
+			st = "in_progress"
+		}
+		items = append(items, backend.PlanItem{Text: txt, Status: st})
+	}
+	return items
 }
