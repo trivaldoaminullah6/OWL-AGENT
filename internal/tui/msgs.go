@@ -3,6 +3,7 @@ package tui
 import (
 	"owl-agent/internal/backend"
 	"owl-agent/internal/detect"
+	"owl-agent/internal/ninerouter"
 )
 
 // BackendEventMsg wraps an event emitted by Backend.Events().
@@ -93,4 +94,25 @@ type FlushChatMsg struct{}
 type FileIndexReadyMsg struct {
 	Root  string
 	Index *FileIndex
+}
+
+// NineRouterStateMsg delivers an updated snapshot of 9Router status and logs.
+type NineRouterStateMsg struct {
+	Snapshot ninerouter.Snapshot
+	Notice   string
+	ChatNote string
+}
+
+// NineRouterUpdateMsg delivers the latest npm version check result for 9Router.
+type NineRouterUpdateMsg struct {
+	LatestVersion string
+}
+
+// NineRouterPollMsg polls live startup logs while 9Router is starting.
+type NineRouterPollMsg struct{}
+
+// NineRouterExecDoneMsg reports completion of an interactive exec (Terminal UI / update).
+type NineRouterExecDoneMsg struct {
+	Action ninerouter.MenuAction
+	Err    error
 }

@@ -30,14 +30,9 @@ Mendukung perpindahan backend langsung di tengah sesi (`/ai-tool`) dengan memori
 
 ---
 
-## Prasyarat & Komponen yang Perlu Diinstal
+## Prasyarat
 
-### 1. Kebutuhan Build
-
-- **Go** `1.27.4` (atau versi kompatibel sesuai `go.mod`) untuk mengompilasi dari source.
-- **Make** (opsional; seluruh target build juga bisa dijalankan langsung lewat `go build`).
-
-### 2. AI CLI Backend (Wajib Minimal Satu)
+### 1. AI CLI Backend (Wajib Minimal Satu)
 
 Owl-Agent tidak menyertakan maupun memodifikasi binary atau file kredensial backend. Pasang dan lakukan login pada minimal satu CLI berikut secara manual sebelum menggunakan `owl`:
 
@@ -46,7 +41,7 @@ Owl-Agent tidak menyertakan maupun memodifikasi binary atau file kredensial back
 
 Keduanya dapat dipasang sekaligus agar Anda bisa berpindah backend kapan saja lewat `/ai-tool`.
 
-### 3. Komponen Opsional (Direkomendasikan)
+### 2. Komponen Opsional (Direkomendasikan)
 
 - **Git**: digunakan secara read-only (`git diff --stat`, `git status`) oleh Cross-Tool Switch Memory (`/memory`) untuk menyusun ringkasan perubahan kode saat pindah backend.
 - **Tool Clipboard Linux**:
@@ -56,43 +51,38 @@ Keduanya dapat dipasang sekaligus agar Anda bisa berpindah backend kapan saja le
 
 ---
 
-## Setup Awal & Instalasi
+## Instalasi (1 Perintah, Tanpa `git clone`)
 
-### Langkah 1: Clone Repository
-
-```bash
-git clone https://github.com/trivaldoaminullah6/OWL-AGENT.git
-cd OWL-AGENT
-```
-
-### Langkah 2: Build dan Pasang Binary `owl`
-
-Pasang ke `~/.local/bin/owl` menggunakan `Makefile`:
+> **Catatan rilis:** Perintah di bawah mengunduh binary rilis dari GitHub Releases (`v*`) dengan verifikasi SHA256 otomatis. Pastikan tag rilis (mis. `v0.1.0`) sudah tersedia di GitHub Releases.
 
 ```bash
-make install
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh
 ```
 
-Alternatif tanpa `make`, atau jika hanya ingin build lokal ke `./bin/owl`:
+Opsi installer:
 
 ```bash
-# Build lokal ke ./bin/owl
-make build
+# Pasang versi tertentu
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh -s -- --version v0.1.0
 
-# Atau langsung dengan go build ke ~/.local/bin/owl
-mkdir -p ~/.local/bin
-go build -trimpath -ldflags="-s -w -X owl-agent/internal/knowledge.DefaultRepoDir=$(pwd)/all-md" -o ~/.local/bin/owl ./cmd/owl
+# Pasang sekaligus tool clipboard Linux (wl-clipboard / xclip via sudo)
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh -s -- --with-deps
+
+# Update ke versi terbaru (cukup jalankan ulang)
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh
+
+# Uninstall binary + blok PATH (~/.config/owl tetap aman; tambah --purge untuk hapus semuanya)
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh -s -- --uninstall
 ```
 
-### Langkah 3: Pastikan `~/.local/bin` Ada di `PATH`
-
-Tambahkan baris berikut ke `~/.bashrc` atau `~/.zshrc` jika `~/.local/bin` belum terdaftar, lalu reload shell Anda:
+Setelah selesai, muat ulang shell (`source ~/.bashrc` atau buka terminal baru), lalu jalankan:
 
 ```bash
-export PATH="$HOME/.local/bin:$PATH"
+owl --version
+owl
 ```
 
-### Langkah 4: Pasang Tool Clipboard (Opsional untuk Linux / WSL2)
+### Clipboard (Opsional untuk Linux / WSL2)
 
 ```bash
 # Ubuntu / Debian (Wayland)
@@ -102,20 +92,32 @@ sudo apt install wl-clipboard
 sudo apt install xclip
 ```
 
-### Langkah 5: Verifikasi Instalasi & Backend
+### Kustomisasi Rules (`owl rules`)
+
+Binary `owl` sudah menyertakan aturan default `all-md` secara *embedded* di memori (tanpa perlu folder clone), dengan prioritas layer (kanan menimpa kiri):
+`embedded` < `~/.config/owl/all-md` < `DefaultRepoDir` < `<cwd>/all-md` < `--rules-dir`.
 
 ```bash
-owl --version
-
-# Verifikasi backend yang terpasang:
-agy --version && agy usage --json
-claude --version && claude auth status
+owl rules list               # Lihat daftar rules aktif beserta sumber layernya
+owl rules init               # Salin rules bawaan ke ~/.config/owl/all-md untuk dikustomisasi
+owl rules init --force       # Timpa file yang sudah ada di ~/.config/owl/all-md
+owl --no-default-rules       # Jalankan tanpa layer embedded bawaan
 ```
 
-### Langkah 6: Jalankan Owl-Agent
+### Build dari Source (Developer)
+
+Membutuhkan **Go** `1.27.4` (atau versi kompatibel sesuai `go.mod`) dan `make` (opsional):
 
 ```bash
-owl
+git clone https://github.com/trivaldoaminullah6/OWL-AGENT.git
+cd OWL-AGENT
+make install
+```
+
+Atau tanpa `git clone` jika `go` sudah terpasang:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/trivaldoaminullah6/OWL-AGENT/main/install.sh | sh -s -- --from-source
 ```
 
 Saat pertama kali dijalankan, Owl-Agent mendeteksi `agy` dan `claude` secara paralel. Jika belum ada CLI yang terpasang atau login, TUI menampilkan layar setup berisi status masing-masing CLI dan langkah loginnya. Setelah login di terminal lain, jalankan `/ai-tool` di dalam `owl` untuk memuat ulang deteksi tanpa perlu keluar.
@@ -149,6 +151,7 @@ owl --debug                          # Simpan log JSON-RPC & stderr ter-redaksi
 | `--agent <name>` | Nama agent yang diteruskan ke `agy acp`. |
 | `--mode <mode>` | Mode eksekusi awal (`default`, `accept-edits`, `auto`, `plan`). |
 | `--rules-dir <dir>` | Direktori kustom berisi file `.md` aturan/skill `all-md`. |
+| `--no-default-rules` | Nonaktifkan layer rules `all-md` embedded bawaan. |
 | `--session <id>` | Muat atau lanjutkan sesi dengan ID tertentu saat startup (`--resume` sebagai alias). |
 | `--no-memory` | Nonaktifkan cross-tool switch memory untuk sesi ini. |
 | `--sandbox` | Jalankan `agy acp` dengan flag `--sandbox`. |
@@ -218,6 +221,7 @@ persist_ttl_days = 7
 | :--- | :--- |
 | `/ai-tool` | Pilih, ganti, atau refresh status backend AI CLI (`antigravity` / `claude`). |
 | `/memory` | Kelola memori switch `/ai-tool` (`preview`, `pin`, `goal`, `clear`, `compact`). |
+| `/9router` | Aktifkan/nonaktifkan gateway 9Router lokal dan akses menu interfacenya. |
 | `/all-md` | Kelola skill & aturan `.md` lintas backend: import, hapus, aktifkan semua, atau pilih per file (alias: `/rules`, `/skills`). |
 | `/model` | Ganti model, tingkat thinking, atau mode eksekusi. |
 | `/usage` | Tampilkan batas kuota akun aktif. |

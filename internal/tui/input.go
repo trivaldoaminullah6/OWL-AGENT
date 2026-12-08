@@ -38,6 +38,7 @@ type InputModel struct {
 	pickedName      string
 	attachments     []AttachedImage
 	width           int
+	maxPopupRows    int
 	theme           Theme
 }
 
@@ -149,11 +150,21 @@ func (m *InputModel) syncHeight() {
 }
 
 func (m *InputModel) SetWidth(width int) {
-	if width < 20 {
-		width = 20
+	if width < 14 {
+		width = 14
 	}
 	m.width = width
-	m.ta.SetWidth(maxInt(16, width-6))
+	m.ta.SetWidth(maxInt(6, width-6))
+}
+
+func (m *InputModel) SetMaxPopupRows(n int) {
+	if n < 2 {
+		n = 2
+	}
+	if n > 7 {
+		n = 7
+	}
+	m.maxPopupRows = n
 }
 
 func (m *InputModel) SetTheme(theme Theme) {
@@ -352,11 +363,16 @@ func (m *InputModel) ViewPopup() string {
 	if !m.PopupOpen() {
 		return ""
 	}
+	boxW := maxInt(10, m.width-4)
+	rowW := maxInt(8, m.width-6)
 	if m.popupMode == popupFile && len(m.fileSuggestions) == 0 && m.fileIndexing {
-		return indentBlock(m.theme.PopupBox.Width(maxInt(20, m.width-4)).Render(m.theme.DimText.Render("mengindeks…")), "  ")
+		return indentBlock(m.theme.PopupBox.Width(boxW).Render(m.theme.DimText.Render(truncateStr("mengindeks…", rowW))), "  ")
 	}
 	n := m.popupCount()
-	maxShow := 7
+	maxShow := m.maxPopupRows
+	if maxShow <= 0 {
+		maxShow = 7
+	}
 	if n < maxShow {
 		maxShow = n
 	}
@@ -377,9 +393,9 @@ func (m *InputModel) ViewPopup() string {
 			if fe.IsDir {
 				tag = "[dir] "
 			}
-			line := fmt.Sprintf("%s @%s", tag, truncateStr(fe.RelPath, m.width-16))
+			line := truncateStr(fmt.Sprintf("%s @%s", tag, fe.RelPath), rowW)
 			if i == m.selIdx {
-				rows = append(rows, m.theme.PopupSel.Width(m.width-6).Render(line))
+				rows = append(rows, m.theme.PopupSel.Width(rowW).Render(line))
 			} else {
 				rows = append(rows, line)
 			}
@@ -387,15 +403,21 @@ func (m *InputModel) ViewPopup() string {
 	} else {
 		for i := start; i < end; i++ {
 			e := m.suggestions[i]
-			line := fmt.Sprintf("/%-14s [%s] %s", e.Name, e.SourceBadge(), truncateStr(e.Description, m.width-30))
+			var raw string
+			if rowW < 34 {
+				raw = fmt.Sprintf("/%s %s", e.Name, e.Description)
+			} else {
+				raw = fmt.Sprintf("/%-14s [%s] %s", e.Name, e.SourceBadge(), e.Description)
+			}
+			line := truncateStr(raw, rowW)
 			if i == m.selIdx {
-				rows = append(rows, m.theme.PopupSel.Width(m.width-6).Render(line))
+				rows = append(rows, m.theme.PopupSel.Width(rowW).Render(line))
 			} else {
 				rows = append(rows, line)
 			}
 		}
 	}
-	return indentBlock(m.theme.PopupBox.Width(maxInt(20, m.width-4)).Render(strings.Join(rows, "\n")), "  ")
+	return indentBlock(m.theme.PopupBox.Width(boxW).Render(strings.Join(rows, "\n")), "  ")
 }
 
 func (m *InputModel) ViewAttachments() string {
@@ -407,14 +429,11 @@ func (m *InputModel) ViewAttachments() string {
 		chips = append(chips, fmt.Sprintf("[img: %s (%s)]", img.Label, FormatByteSize(img.SizeBytes)))
 	}
 	line := strings.Join(chips, " ") + "  (Ctrl+X hapus)"
-	return "  " + m.theme.DimText.Render(truncateStr(line, maxInt(16, m.width-4)))
+	return "  " + m.theme.DimText.Render(truncateStr(line, maxInt(10, m.width-4)))
 }
 
 func (m *InputModel) ViewInput() string {
-	divW := m.width - 4
-	if divW < 10 {
-		divW = 10
-	}
+	divW := maxInt(6, m.width-4)
 	rule := "  " + m.theme.Divider.Render(strings.Repeat("─", divW))
 	return rule + "\n" + indentBlock(m.ta.View(), "  ") + "\n" + rule
 }

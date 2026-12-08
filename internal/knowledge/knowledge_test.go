@@ -219,3 +219,86 @@ func TestLoadFromDirsSignatureCache(t *testing.T) {
 		t.Fatalf("expected cache invalidation on edit, got hash=%q content=%q", b4.Hash, b4.Docs[0].Content)
 	}
 }
+
+func TestEmbeddedDefaultsOverrideAndInit(t *testing.T) {
+	origRepoDir := DefaultRepoDir
+	DefaultRepoDir = ""
+	t.Cleanup(func() { DefaultRepoDir = origRepoDir })
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	emptyWS := t.TempDir()
+
+	// 1. Without any local all-md directories, embedded defaults still load.
+	b := LoadWithOptions(LoadOptions{CWD: emptyWS})
+	if len(b.Docs) == 0 {
+		t.Fatal("expected embedded default rules to load without disk dirs")
+	}
+	if b.Docs[0].RelPath != "01-anti-halusinasi.md" || b.Docs[0].SourceDir != EmbeddedSourceDir {
+		t.Fatalf("unexpected embedded doc: %+v", b.Docs[0])
+	}
+	if err := DeleteFile(b.Docs[0]); err == nil {
+		t.Fatal("expected DeleteFile to reject embedded doc")
+	}
+
+	// 2. NoDefaultRules disables embedded layer.
+	bNoDef := LoadWithOptions(LoadOptions{CWD: emptyWS, NoDefaultRules: true})
+	if len(bNoDef.Docs) != 0 {
+		t.Fatalf("expected 0 docs with NoDefaultRules=true, got %+v", bNoDef.Docs)
+	}
+
+	// 3. ~/.config/owl/all-md overrides embedded, and <cwd>/all-md overrides ~/.config/owl/all-md.
+	userDir := filepath.Join(home, ".config", "owl", "all-md")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "01-anti-halusinasi.md"), []byte("# User Override\nCustom user body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bUser := LoadWithOptions(LoadOptions{CWD: emptyWS})
+	if len(bUser.Docs) != 1 || !strings.Contains(bUser.Docs[0].Content, "Custom user body") {
+		t.Fatalf("expected user config dir to override embedded, got %+v", bUser.Docs)
+	}
+
+	wsDir := filepath.Join(emptyWS, "all-md")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "01-anti-halusinasi.md"), []byte("# WS Override\nWorkspace body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bWS := LoadWithOptions(LoadOptions{CWD: emptyWS})
+	if len(bWS.Docs) != 1 || !strings.Contains(bWS.Docs[0].Content, "Workspace body") {
+		t.Fatalf("expected workspace all-md to override user config dir, got %+v", bWS.Docs)
+	}
+
+	// 4. InitDefaultRules respects existing files unless force=true.
+	initDir := t.TempDir()
+	customPath := filepath.Join(initDir, "01-anti-halusinasi.md")
+	if err := os.WriteFile(customPath, []byte("# Keep Me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	created, skipped, err := InitDefaultRules(initDir, false)
+	if err != nil {
+		t.Fatalf("InitDefaultRules(force=false) error: %v", err)
+	}
+	if len(created) != 0 || len(skipped) != 1 {
+		t.Fatalf("expected 0 created and 1 skipped, got created=%v skipped=%v", created, skipped)
+	}
+	raw, _ := os.ReadFile(customPath)
+	if string(raw) != "# Keep Me" {
+		t.Fatalf("expected existing file preserved without --force, got %q", string(raw))
+	}
+
+	created, skipped, err = InitDefaultRules(initDir, true)
+	if err != nil {
+		t.Fatalf("InitDefaultRules(force=true) error: %v", err)
+	}
+	if len(created) != 1 || len(skipped) != 0 {
+		t.Fatalf("expected 1 created and 0 skipped with force=true, got created=%v skipped=%v", created, skipped)
+	}
+	raw, _ = os.ReadFile(customPath)
+	if !strings.Contains(string(raw), "Panduan Penalaran") {
+		t.Fatalf("expected overwritten embedded content with force=true, got %q", string(raw))
+	}
+}

@@ -101,9 +101,22 @@ func canonicalDir(dir string) string {
 	return filepath.Clean(dir)
 }
 
-// Load discovers all-md directories for cwd/explicitDir and loads all markdown rules.
+// LoadOptions configures how all-md knowledge rules are discovered and loaded.
+type LoadOptions struct {
+	CWD            string
+	ExplicitDir    string
+	NoDefaultRules bool
+}
+
+// Load discovers all-md directories for cwd/explicitDir and loads markdown rules
+// on top of the embedded default rules layer.
 func Load(cwd, explicitDir string) Bundle {
-	return LoadFromDirs(DiscoverDirs(cwd, explicitDir))
+	return LoadWithOptions(LoadOptions{CWD: cwd, ExplicitDir: explicitDir})
+}
+
+// LoadWithOptions loads markdown rules according to opts.
+func LoadWithOptions(opts LoadOptions) Bundle {
+	return loadDirsInternal(DiscoverDirs(opts.CWD, opts.ExplicitDir), !opts.NoDefaultRules)
 }
 
 type fileSig struct {
@@ -113,11 +126,12 @@ type fileSig struct {
 }
 
 var (
-	loadCacheMu     sync.Mutex
-	cachedDirs      []string
-	cachedSigs      []fileSig
-	cachedBundle    Bundle
-	hasCachedBundle bool
+	loadCacheMu           sync.Mutex
+	cachedDirs            []string
+	cachedIncludeEmbedded bool
+	cachedSigs            []fileSig
+	cachedBundle          Bundle
+	hasCachedBundle       bool
 )
 
 func collectFileSigs(dirs []string) []fileSig {
@@ -194,20 +208,25 @@ func cloneBundle(src Bundle) Bundle {
 // LoadFromDirs loads, merges, and hashes markdown rules from the given ordered directories.
 // Later directories override earlier ones when RelPath matches.
 func LoadFromDirs(dirs []string) Bundle {
+	return loadDirsInternal(dirs, false)
+}
+
+func loadDirsInternal(dirs []string, includeEmbedded bool) Bundle {
 	sigs := collectFileSigs(dirs)
 
 	loadCacheMu.Lock()
-	if hasCachedBundle && equalStrings(dirs, cachedDirs) && equalFileSigs(sigs, cachedSigs) {
+	if hasCachedBundle && cachedIncludeEmbedded == includeEmbedded && equalStrings(dirs, cachedDirs) && equalFileSigs(sigs, cachedSigs) {
 		hit := cloneBundle(cachedBundle)
 		loadCacheMu.Unlock()
 		return hit
 	}
 	loadCacheMu.Unlock()
 
-	b := loadFromDirsUncached(dirs)
+	b := loadFromDirsUncached(dirs, includeEmbedded)
 
 	loadCacheMu.Lock()
 	cachedDirs = append([]string(nil), dirs...)
+	cachedIncludeEmbedded = includeEmbedded
 	cachedSigs = sigs
 	cachedBundle = cloneBundle(b)
 	hasCachedBundle = true
@@ -216,11 +235,17 @@ func LoadFromDirs(dirs []string) Bundle {
 	return b
 }
 
-func loadFromDirsUncached(dirs []string) Bundle {
-	b := Bundle{
-		Dirs: append([]string(nil), dirs...),
+func loadFromDirsUncached(dirs []string, includeEmbedded bool) Bundle {
+	b := Bundle{}
+	if includeEmbedded {
+		b.Dirs = append(b.Dirs, EmbeddedSourceDir)
 	}
+	b.Dirs = append(b.Dirs, dirs...)
 	byRel := make(map[string]Doc)
+
+	if includeEmbedded {
+		loadEmbeddedInto(byRel, &b.Warnings)
+	}
 
 	for _, dir := range dirs {
 		info, err := os.Stat(dir)
@@ -492,6 +517,9 @@ func ImportFile(srcPath, cwd, targetDir string) (Doc, error) {
 
 // DeleteFile deletes a markdown knowledge file after verifying it resides inside doc.SourceDir.
 func DeleteFile(doc Doc) error {
+	if doc.SourceDir == EmbeddedSourceDir {
+		return errors.New("aturan bawaan (embedded) tidak dapat dihapus; timpa lewat ~/.config/owl/all-md/")
+	}
 	if strings.TrimSpace(doc.FullPath) == "" || strings.TrimSpace(doc.SourceDir) == "" {
 		return errors.New("metadata file tidak lengkap")
 	}

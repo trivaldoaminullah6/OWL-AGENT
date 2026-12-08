@@ -22,6 +22,7 @@ import (
 	"owl-agent/internal/detect"
 	"owl-agent/internal/knowledge"
 	"owl-agent/internal/memory"
+	"owl-agent/internal/ninerouter"
 )
 
 // RunConfig configures the interactive TUI session.
@@ -33,6 +34,7 @@ type RunConfig struct {
 	InitialMode      string
 	PreferredTool    string
 	RulesDir         string
+	NoDefaultRules   bool
 	MemoryConfig     memory.Config
 	MemoryPersistDir string
 	Version          string
@@ -72,6 +74,7 @@ type Model struct {
 	initialMode      string
 	preferredTool     string
 	rulesDir          string
+	noDefaultRules    bool
 	allMDMode         string
 	allMDSelected     map[string]bool
 	allKnowledge       knowledge.Bundle
@@ -89,6 +92,7 @@ type Model struct {
 	pendingHandoffTool string
 	compactingMemory   bool
 	compactBuf         strings.Builder
+	nineRouter         *ninerouter.Manager
 
 	toolStatuses  []detect.ToolStatus
 	activeToolID  string
@@ -175,6 +179,7 @@ func NewModel(b backend.Backend, rc RunConfig) Model {
 		initialMode:       rc.InitialMode,
 		preferredTool:     config.NormalizeToolID(rc.PreferredTool),
 		rulesDir:          rc.RulesDir,
+		noDefaultRules:    rc.NoDefaultRules,
 		allMDMode:         knowledge.NormalizeMode(rc.Config.General.AllMDMode),
 		allMDSelected:     selMap,
 		injectedRulesHash: make(map[string]string),
@@ -182,6 +187,7 @@ func NewModel(b backend.Backend, rc RunConfig) Model {
 		memory:            memStore,
 		memoryCfg:         memCfg,
 		memoryPersistDir:  rc.MemoryPersistDir,
+		nineRouter:        ninerouter.NewManager(),
 		toolStatuses:      statuses,
 		checkingTools:     checking,
 		width:             w,
@@ -252,7 +258,11 @@ func (m *Model) selectedSlice() []string {
 }
 
 func (m *Model) reloadKnowledge() {
-	m.allKnowledge = knowledge.Load(m.cwd, m.rulesDir)
+	m.allKnowledge = knowledge.LoadWithOptions(knowledge.LoadOptions{
+		CWD:            m.cwd,
+		ExplicitDir:    m.rulesDir,
+		NoDefaultRules: m.noDefaultRules,
+	})
 	m.allMDMode = knowledge.NormalizeMode(m.allMDMode)
 	m.knowledge = m.allKnowledge.FilterActive(m.allMDMode, m.selectedSlice())
 	m.header.RulesCount = len(m.knowledge.Docs)
@@ -315,6 +325,9 @@ func (m *Model) syncBackendHeader(b backend.Backend) {
 func (m *Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
 	cmds = append(cmds, textarea.Blink)
+	if probeCmd := m.probeNineRouterHeaderCmd(); probeCmd != nil {
+		cmds = append(cmds, probeCmd)
+	}
 
 	if m.backend == nil && m.detectFn != nil {
 		detectFn := m.detectFn
@@ -453,6 +466,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pendingHandoffTool = ""
 		m.header.Streaming = false
 		m.header.Tokens = nil
+		m.header.SessionTokensIn = 0
+		m.header.SessionTokensOut = 0
 		m.header.ContextUsed = 0
 		m.header.ContextSize = 0
 		m.autoConfirmed = false
@@ -594,6 +609,64 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.modal.Sessions = msg.Sessions
 		m.modal.SelIdx = 0
+		return m, nil
+
+	case NineRouterStateMsg:
+		m.syncNineRouterHeader(msg.Snapshot)
+		if m.modal.Kind == modalNineRouter {
+			m.modal.NineRouter = msg.Snapshot
+			if msg.Notice != "" {
+				m.modal.NineRouterNotice = msg.Notice
+			}
+			m.clampNineRouterSel()
+		}
+		if msg.ChatNote != "" {
+			m.chat.AddSystem(msg.ChatNote)
+		}
+		return m, nil
+
+	case NineRouterUpdateMsg:
+		if m.nineRouter != nil {
+			snap := m.nineRouter.SetLatestVersion(msg.LatestVersion)
+			if m.modal.Kind == modalNineRouter {
+				m.modal.NineRouter = snap
+				m.clampNineRouterSel()
+			}
+		}
+		return m, nil
+
+	case NineRouterPollMsg:
+		if m.modal.Kind == modalNineRouter && m.nineRouter != nil {
+			snap := m.nineRouter.Snapshot()
+			if snap.Status == ninerouter.StatusStarting || snap.Status == ninerouter.StatusActive {
+				m.modal.NineRouter = snap
+				m.syncNineRouterHeader(snap)
+				m.clampNineRouterSel()
+			}
+			if m.modal.NineRouter.Status == ninerouter.StatusStarting {
+				return m, tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg {
+					return NineRouterPollMsg{}
+				})
+			}
+		}
+		return m, nil
+
+	case NineRouterExecDoneMsg:
+		if m.nineRouter != nil {
+			snap := m.nineRouter.Probe()
+			m.syncNineRouterHeader(snap)
+			if m.modal.Kind == modalNineRouter {
+				m.modal.NineRouter = snap
+				m.clampNineRouterSel()
+				if msg.Err != nil {
+					m.modal.NineRouterNotice = "Error: " + msg.Err.Error()
+				} else if msg.Action == ninerouter.ActionUpdate {
+					m.modal.NineRouterNotice = "Update finished."
+				} else if msg.Action == ninerouter.ActionTerminalUI {
+					m.modal.NineRouterNotice = "Returned from 9Router Terminal UI."
+				}
+			}
+		}
 		return m, nil
 
 	case ErrMsg:
@@ -834,6 +907,12 @@ func (m *Model) handleBackendEvent(ev backend.Event) tea.Cmd {
 		}
 		if e.Usage != nil {
 			m.header.Tokens = e.Usage
+			if e.Usage.Input != nil {
+				m.header.SessionTokensIn += *e.Usage.Input
+			}
+			if e.Usage.Output != nil {
+				m.header.SessionTokensOut += *e.Usage.Output
+			}
 			if e.Usage.ContextUsed != nil {
 				m.header.ContextUsed = *e.Usage.ContextUsed
 			}
@@ -878,7 +957,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.quitArmed {
-			return m, tea.Quit
+			return m, m.quitWithCleanupCmd()
 		}
 		m.quitArmed = true
 		m.quitSeq++
@@ -1095,6 +1174,9 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.modal.Kind == modalMemory {
 		return m.handleMemoryModalKey(msg)
+	}
+	if m.modal.Kind == modalNineRouter {
+		return m.handleNineRouterModalKey(msg)
 	}
 
 	switch key {
@@ -1453,7 +1535,7 @@ func (m *Model) copyLastAssistant() {
 func (m *Model) execLocalCommand(res commands.Resolution) tea.Cmd {
 	switch res.Name {
 	case "exit":
-		return tea.Quit
+		return m.quitWithCleanupCmd()
 	case "ai-tool":
 		statuses := m.toolStatuses
 		if len(statuses) == 0 {
@@ -1510,6 +1592,8 @@ func (m *Model) execLocalCommand(res commands.Resolution) tea.Cmd {
 		return nil
 	case "memory":
 		return m.execMemoryCommand(res.Args)
+	case "9router":
+		return m.execNineRouterCommand()
 	case "help":
 		m.modal = ModalState{
 			Kind:      modalHelp,
@@ -1629,6 +1713,8 @@ func (m *Model) applySessionState(st backend.SessionState) {
 	m.header.Title = ""
 	m.header.ContextUsed = 0
 	m.header.Tokens = nil
+	m.header.SessionTokensIn = 0
+	m.header.SessionTokensOut = 0
 	m.autoConfirmed = false
 	if st.Model != "" {
 		m.header.Model = st.Model
@@ -1763,6 +1849,14 @@ func (m *Model) recalcLayout() {
 		m.height = 24
 	}
 	m.input.SetWidth(m.width)
+	maxPopup := (m.height - 8) / 2
+	if maxPopup < 2 {
+		maxPopup = 2
+	}
+	if maxPopup > 7 {
+		maxPopup = 7
+	}
+	m.input.SetMaxPopupRows(maxPopup)
 	workingH := 0
 	if m.streaming {
 		workingH = 1
@@ -1778,8 +1872,8 @@ func (m *Model) recalcLayout() {
 	inputH := lipgloss.Height(m.input.ViewInput())
 	footerH := 1
 	chatH := m.height - workingH - attachH - popupH - inputH - footerH
-	if chatH < 4 {
-		chatH = 4
+	if chatH < 1 {
+		chatH = 1
 	}
 	m.chat.SetSize(m.width, chatH)
 }
@@ -1804,7 +1898,7 @@ func (m *Model) View() string {
 
 	mainStack := lipgloss.JoinVertical(lipgloss.Left, rows...)
 	if m.modal.Active() {
-		modalView := m.modal.View(m.theme, m.width)
+		modalView := m.modal.View(m.theme, m.width, m.height)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modalView)
 	}
 	return mainStack
@@ -1842,6 +1936,7 @@ func Run(_ context.Context, rc RunConfig) (retErr error) {
 
 	model := NewModel(rc.Backend, rc)
 	defer func() {
+		model.stopNineRouterOnExit()
 		if model.memory != nil && model.memoryCfg.PersistOnExit && model.memoryCfg.Enabled {
 			_ = model.memory.SaveSnapshot(model.memoryPersistDir)
 		}
@@ -2428,6 +2523,214 @@ func (m *Model) handleMemoryModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) syncNineRouterHeader(snap ninerouter.Snapshot) {
+	status := string(snap.Status)
+	if status == "" {
+		status = string(ninerouter.StatusInactive)
+	}
+	port := snap.Port
+	if port <= 0 {
+		port = ninerouter.DefaultPort
+	}
+	if m.header.NineRouterStatus == status && m.header.NineRouterPort == port {
+		return
+	}
+	m.header.NineRouterStatus = status
+	m.header.NineRouterPort = port
+	m.chat.SetHeader(m.header)
+}
+
+func (m *Model) probeNineRouterHeaderCmd() tea.Cmd {
+	mgr := m.nineRouter
+	if mgr == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return NineRouterStateMsg{Snapshot: mgr.Probe()}
+	}
+}
+
+func (m *Model) stopNineRouterOnExit() {
+	if m.nineRouter == nil {
+		return
+	}
+	snap := m.nineRouter.Probe()
+	if snap.Status == ninerouter.StatusActive || snap.Status == ninerouter.StatusStarting {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		m.nineRouter.Stop(ctx)
+		cancel()
+	}
+}
+
+func (m *Model) quitWithCleanupCmd() tea.Cmd {
+	return func() tea.Msg {
+		m.stopNineRouterOnExit()
+		return tea.Quit()
+	}
+}
+
+func (m *Model) execNineRouterCommand() tea.Cmd {
+	if m.nineRouter == nil {
+		m.nineRouter = ninerouter.NewManager()
+	}
+	snap := m.nineRouter.Probe()
+	m.syncNineRouterHeader(snap)
+	m.modal = ModalState{
+		Kind:       modalNineRouter,
+		NineRouter: snap,
+		SelIdx:     0,
+	}
+	return m.checkNineRouterUpdateCmd()
+}
+
+func (m *Model) clampNineRouterSel() {
+	n := m.modal.ListLen()
+	if n <= 0 {
+		m.modal.SelIdx = 0
+		return
+	}
+	if m.modal.SelIdx < 0 {
+		m.modal.SelIdx = 0
+	} else if m.modal.SelIdx >= n {
+		m.modal.SelIdx = n - 1
+	}
+}
+
+func (m *Model) checkNineRouterUpdateCmd() tea.Cmd {
+	mgr := m.nineRouter
+	if mgr == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		ver, err := mgr.CheckUpdate(ctx)
+		if err != nil {
+			return NineRouterUpdateMsg{}
+		}
+		return NineRouterUpdateMsg{LatestVersion: ver}
+	}
+}
+
+func (m *Model) handleNineRouterModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.nineRouter == nil {
+		m.nineRouter = ninerouter.NewManager()
+	}
+	key := msg.String()
+	switch key {
+	case "esc", "ctrl+c":
+		m.modal.Close()
+		return m, nil
+	case "up", "k":
+		m.modal.Move(-1)
+		return m, nil
+	case "down", "j":
+		m.modal.Move(1)
+		return m, nil
+	case "r":
+		m.modal.NineRouter = m.nineRouter.Probe()
+		m.syncNineRouterHeader(m.modal.NineRouter)
+		m.modal.NineRouterNotice = "Refreshed."
+		m.clampNineRouterSel()
+		return m, m.checkNineRouterUpdateCmd()
+	case "enter":
+		snap := m.modal.NineRouter
+		if m.modal.SelIdx == 0 {
+			mgr := m.nineRouter
+			if snap.Status == ninerouter.StatusInactive {
+				m.modal.NineRouter.Status = ninerouter.StatusStarting
+				m.modal.NineRouter.Err = ""
+				m.modal.NineRouterNotice = ""
+				m.syncNineRouterHeader(m.modal.NineRouter)
+				startCmd := func() tea.Msg {
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					res := mgr.Start(ctx)
+					notice := ""
+					if res.Status == ninerouter.StatusActive {
+						notice = "9Router activated."
+					}
+					return NineRouterStateMsg{Snapshot: res, Notice: notice}
+				}
+				pollCmd := tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg {
+					return NineRouterPollMsg{}
+				})
+				return m, tea.Batch(startCmd, pollCmd, m.checkNineRouterUpdateCmd())
+			}
+			m.modal.NineRouterNotice = "Deactivating 9Router..."
+			return m, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				res := mgr.Stop(ctx)
+				return NineRouterStateMsg{Snapshot: res, Notice: "9Router deactivated."}
+			}
+		}
+
+		if snap.Status != ninerouter.StatusActive {
+			return m, nil
+		}
+		items := snap.MenuItems()
+		itemIdx := m.modal.SelIdx - 1
+		if itemIdx < 0 || itemIdx >= len(items) {
+			return m, nil
+		}
+		item := items[itemIdx]
+		switch item.Action {
+		case ninerouter.ActionWebUI:
+			if err := m.nineRouter.OpenBrowser(snap.DashboardURL); err != nil {
+				m.modal.NineRouterNotice = fmt.Sprintf("Failed to open browser: %v", err)
+			} else {
+				m.modal.NineRouterNotice = "Opened " + snap.DashboardURL + " in browser."
+			}
+			return m, nil
+
+		case ninerouter.ActionTerminalUI:
+			cmd, err := m.nineRouter.TerminalUICommand()
+			if err != nil {
+				m.modal.NineRouterNotice = err.Error()
+				return m, nil
+			}
+			return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+				return NineRouterExecDoneMsg{Action: ninerouter.ActionTerminalUI, Err: err}
+			})
+
+		case ninerouter.ActionHideTray:
+			m.modal.Close()
+			m.chat.AddSystem(fmt.Sprintf("9Router running in background at %s. Run /9router to manage or deactivate.", snap.ServerURL))
+			return m, nil
+
+		case ninerouter.ActionUpdate:
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			m.nineRouter.Stop(ctx)
+			cancel()
+			cmd, err := m.nineRouter.UpdateCommand()
+			if err != nil {
+				m.modal.NineRouter = m.nineRouter.Probe()
+				m.modal.NineRouterNotice = err.Error()
+				return m, nil
+			}
+			return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+				return NineRouterExecDoneMsg{Action: ninerouter.ActionUpdate, Err: err}
+			})
+
+		case ninerouter.ActionExit:
+			mgr := m.nineRouter
+			m.modal.Close()
+			return m, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				res := mgr.Stop(ctx)
+				note := "9Router stopped."
+				if res.Err != "" {
+					note = "9Router stop warning: " + res.Err
+				}
+				return NineRouterStateMsg{Snapshot: res, ChatNote: note}
+			}
+		}
 	}
 	return m, nil
 }

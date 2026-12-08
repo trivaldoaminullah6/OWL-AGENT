@@ -6,12 +6,14 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"owl-agent/internal/backend"
 	"owl-agent/internal/commands"
 	"owl-agent/internal/detect"
 	"owl-agent/internal/knowledge"
 	"owl-agent/internal/memory"
+	"owl-agent/internal/ninerouter"
 )
 
 type modalKind int
@@ -29,6 +31,7 @@ const (
 	modalHelp
 	modalAllMD
 	modalMemory
+	modalNineRouter
 )
 
 const (
@@ -80,6 +83,8 @@ type ModalState struct {
 	MemoryPreview    string
 	MemoryPinInput   string
 	MemoryNotice     string
+	NineRouter       ninerouter.Snapshot
+	NineRouterNotice string
 }
 
 func (m *ModalState) Active() bool {
@@ -179,6 +184,7 @@ func (m *ModalState) Close() {
 	m.Loading = false
 	m.UsageUnsupported = false
 	m.ModelReadOnly = false
+	m.NineRouterNotice = ""
 }
 
 func (m *ModalState) ListLen() int {
@@ -206,6 +212,11 @@ func (m *ModalState) ListLen() int {
 			return 1 + len(m.AllMDBundle.Docs)
 		}
 		return 0
+	case modalNineRouter:
+		if m.NineRouter.Status == ninerouter.StatusActive {
+			return 1 + len(m.NineRouter.MenuItems())
+		}
+		return 1
 	}
 	return 0
 }
@@ -218,41 +229,107 @@ func (m *ModalState) Move(delta int) {
 	m.SelIdx = (m.SelIdx + delta + n) % n
 }
 
-func (m *ModalState) View(t Theme, width int) string {
+func (m *ModalState) View(t Theme, width, height int) string {
 	boxW := width - 6
+	padH, padV := 2, 1
+	if width < 36 {
+		boxW = width - 4
+		padH = 1
+	}
+	if height > 0 && height < 18 {
+		padV = 0
+	}
 	if boxW > 88 {
 		boxW = 88
 	}
-	if boxW < 36 {
-		boxW = 36
+	if boxW < 14 {
+		boxW = 14
+	}
+	innerW := boxW - (padH * 2)
+	if innerW < 10 {
+		innerW = 10
 	}
 
 	var body string
 	switch m.Kind {
 	case modalPermission:
-		body = m.viewPermission(t, boxW-6)
+		body = m.viewPermission(t, innerW)
 	case modalPlan:
-		body = m.viewPlan(t, boxW-6)
+		body = m.viewPlan(t, innerW)
 	case modalAutoConfirm:
-		body = m.viewAutoConfirm(t, boxW-6)
+		body = m.viewAutoConfirm(t, innerW)
 	case modalAITool:
-		body = m.viewAITool(t, boxW-6)
+		body = m.viewAITool(t, innerW)
 	case modalUsage:
-		body = m.viewUsage(t, boxW-6)
+		body = m.viewUsage(t, innerW)
 	case modalModel:
-		body = m.viewModel(t, boxW-6)
+		body = m.viewModel(t, innerW)
 	case modalResume:
-		body = m.viewResume(t, boxW-6)
+		body = m.viewResume(t, innerW)
 	case modalTheme:
-		body = m.viewTheme(t, boxW-6)
+		body = m.viewTheme(t, innerW)
 	case modalHelp:
-		body = m.viewHelp(t, boxW-6)
+		body = m.viewHelp(t, innerW)
 	case modalAllMD:
-		body = m.viewAllMD(t, boxW-6)
+		body = m.viewAllMD(t, innerW)
 	case modalMemory:
-		body = m.viewMemory(t, boxW-6)
+		body = m.viewMemory(t, innerW)
+	case modalNineRouter:
+		body = m.viewNineRouter(t, innerW)
 	}
-	return t.ModalBox.Width(boxW).Render(body)
+	if height > 0 {
+		maxBodyH := height - 2 - (padV * 2) - 2
+		if maxBodyH < 3 {
+			maxBodyH = 3
+		}
+		body = clampModalBody(body, maxBodyH)
+	}
+	boxStyle := t.ModalBox.Padding(padV, padH).Width(boxW)
+	return boxStyle.Render(body)
+}
+
+func clampModalBody(body string, maxLines int) string {
+	lines := strings.Split(body, "\n")
+	if maxLines <= 0 || len(lines) <= maxLines {
+		return body
+	}
+	if maxLines <= 3 {
+		return strings.Join(lines[:maxLines], "\n")
+	}
+	// Keep title (lines[0]) and footer hint (lines[len-1]); window middle around active selection.
+	head := lines[0]
+	foot := lines[len(lines)-1]
+	mid := lines[1 : len(lines)-1]
+	quota := maxLines - 2
+	if len(mid) <= quota {
+		return body
+	}
+	focus := -1
+	for i, l := range mid {
+		if strings.Contains(l, "\x1b[7m") {
+			focus = i
+			break
+		}
+	}
+	start := 0
+	if focus >= 0 {
+		start = focus - quota/2
+	}
+	if start+quota > len(mid) {
+		start = len(mid) - quota
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := start + quota
+	if end > len(mid) {
+		end = len(mid)
+	}
+	out := make([]string, 0, maxLines)
+	out = append(out, head)
+	out = append(out, mid[start:end]...)
+	out = append(out, foot)
+	return strings.Join(out, "\n")
 }
 
 func (m *ModalState) viewPermission(t Theme, w int) string {
@@ -275,7 +352,7 @@ func (m *ModalState) viewPermission(t Theme, w int) string {
 	}
 	b.WriteByte('\n')
 	for i, opt := range p.Options {
-		line := fmt.Sprintf("[%d] %s (%s)", i+1, opt.Label, opt.Kind)
+		line := truncateStr(fmt.Sprintf("[%d] %s (%s)", i+1, opt.Label, opt.Kind), w)
 		if i == m.SelIdx {
 			b.WriteString(t.PopupSel.Width(w).Render(line))
 		} else {
@@ -283,7 +360,7 @@ func (m *ModalState) viewPermission(t Theme, w int) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter pilih │ 1-9 shortcut │ Esc/Ctrl+C batal"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter pilih │ 1-9 shortcut │ Esc/Ctrl+C batal", w)))
 	return b.String()
 }
 
@@ -302,7 +379,7 @@ func (m *ModalState) viewPlan(t Theme, w int) string {
 		b.WriteString(truncateThought(p.Plan, 700) + "\n\n")
 	}
 	for i, opt := range p.Options {
-		line := fmt.Sprintf("[%d] %s", i+1, opt.Label)
+		line := truncateStr(fmt.Sprintf("[%d] %s", i+1, opt.Label), w)
 		if i == m.SelIdx {
 			b.WriteString(t.PopupSel.Width(w).Render(line))
 		} else {
@@ -310,7 +387,7 @@ func (m *ModalState) viewPlan(t Theme, w int) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter pilih │ y setuju │ n tolak │ Esc/Ctrl+C batal"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter pilih │ y setuju │ n tolak │ Esc/Ctrl+C batal", w)))
 	return b.String()
 }
 
@@ -326,6 +403,7 @@ func (m *ModalState) viewAutoConfirm(t Theme, w int) string {
 		"[2] Batal, kembali ke mode default",
 	}
 	for i, line := range opts {
+		line = truncateStr(line, w)
 		if i == m.SelIdx {
 			b.WriteString(t.PopupSel.Width(w).Render(line))
 		} else {
@@ -333,7 +411,7 @@ func (m *ModalState) viewAutoConfirm(t Theme, w int) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter pilih │ y lanjut │ n/Esc batal"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter pilih │ y lanjut │ n/Esc batal", w)))
 	return b.String()
 }
 
@@ -371,7 +449,12 @@ func (m *ModalState) viewAITool(t Theme, w int) string {
 				badge = "✗ belum terpasang"
 				detail = st.Message
 			}
-			line := fmt.Sprintf("%s%-17s %-18s %s", mark, st.Name, badge, truncateStr(detail, w-40))
+			var line string
+			if w < 44 {
+				line = truncateStr(fmt.Sprintf("%s%s %s %s", mark, st.Name, badge, detail), w)
+			} else {
+				line = truncateStr(fmt.Sprintf("%s%-17s %-18s %s", mark, st.Name, badge, detail), w)
+			}
 			if i == m.SelIdx {
 				b.WriteString(t.PopupSel.Width(w).Render(line))
 			} else if st.Status == detect.StatusReady {
@@ -382,15 +465,15 @@ func (m *ModalState) viewAITool(t Theme, w int) string {
 			b.WriteByte('\n')
 
 			if st.Status == detect.StatusMissing && st.InstallHint != "" {
-				b.WriteString("    " + t.DimText.Render("→ "+truncateStr(st.InstallHint, w-8)) + "\n")
+				b.WriteString("    " + t.DimText.Render(truncateStr("→ "+st.InstallHint, maxInt(6, w-4))) + "\n")
 			} else if st.Status == detect.StatusUnauthenticated && st.AuthHint != "" {
-				b.WriteString("    " + t.DimText.Render("→ "+truncateStr(st.AuthHint, w-8)) + "\n")
+				b.WriteString("    " + t.DimText.Render(truncateStr("→ "+st.AuthHint, maxInt(6, w-4))) + "\n")
 			} else if st.Status == detect.StatusTimeout && st.Selectable() {
-				b.WriteString("    " + t.DimText.Render("→ Tekan Enter untuk tetap mencoba, atau r untuk refresh") + "\n")
+				b.WriteString("    " + t.DimText.Render(truncateStr("→ Tekan Enter untuk tetap mencoba, atau r untuk refresh", maxInt(6, w-4))) + "\n")
 			}
 		}
 	}
-	b.WriteString("\n" + t.DimText.Render("Enter pilih · r refresh · Esc tutup"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("Enter pilih · r refresh · Esc tutup", w)))
 	return b.String()
 }
 
@@ -422,36 +505,48 @@ func (m *ModalState) viewUsage(t Theme, w int) string {
 			b.WriteString(t.DimText.Render("Sumber: "+m.Usage.Source+ts) + "\n\n")
 		}
 		lastGroup := ""
+		barW := 20
+		nameW := 22
+		if w < 58 {
+			barW = 10
+			nameW = maxInt(8, w-28)
+		}
 		for _, it := range m.Usage.Items {
 			if it.Group != "" && it.Group != lastGroup {
 				if lastGroup != "" {
 					b.WriteByte('\n')
 				}
-				b.WriteString(lipgloss.NewStyle().Bold(true).Render(it.Group) + "\n")
+				b.WriteString(lipgloss.NewStyle().Bold(true).Render(truncateStr(it.Group, w)) + "\n")
 				lastGroup = it.Group
 			}
 			pctText := "n/a"
-			bar := renderBar(0, 20)
+			bar := renderBar(0, barW)
 			if it.RemainingFraction != nil {
 				pct := int(*it.RemainingFraction*100 + 0.5)
-				bar = renderBar(pct, 20)
+				bar = renderBar(pct, barW)
 				pctText = fmt.Sprintf("%3d%%", pct)
 			} else if it.Used != nil && it.Max != nil && *it.Max > 0 {
 				rem := 100 - int((*it.Used / *it.Max)*100+0.5)
-				bar = renderBar(rem, 20)
+				bar = renderBar(rem, barW)
 				pctText = fmt.Sprintf("%3d%%", rem)
 			} else {
-				bar = "[" + strings.Repeat("?", 20) + "]"
+				bar = "[" + strings.Repeat("?", barW) + "]"
 			}
 			resetInfo := "(Full)"
 			if it.ResetAt != nil {
 				resetInfo = formatResetTimePtr(it.ResetAt)
 			}
-			b.WriteString(fmt.Sprintf("  %-22s %s %s  %s\n", truncateStr(it.Name, 22), bar, pctText, resetInfo))
+			var line string
+			if w < 38 {
+				line = truncateStr(fmt.Sprintf("  %s %s %s", it.Name, pctText, resetInfo), w)
+			} else {
+				line = truncateStr(fmt.Sprintf("  %-*s %s %s  %s", nameW, truncateStr(it.Name, nameW), bar, pctText, resetInfo), w)
+			}
+			b.WriteString(line + "\n")
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString(t.DimText.Render("r refresh │ Esc / Enter tutup"))
+	b.WriteString(t.DimText.Render(truncateStr("r refresh │ Esc / Enter tutup", w)))
 	return b.String()
 }
 
@@ -488,7 +583,7 @@ func (m *ModalState) viewModel(t Theme, w int) string {
 			if it.Active {
 				mark = "* "
 			}
-			line := mark + truncateStr(it.Label, w-4)
+			line := truncateStr(mark+it.Label, w)
 			if i == m.SelIdx {
 				b.WriteString(t.PopupSel.Width(w).Render(line))
 			} else {
@@ -497,7 +592,7 @@ func (m *ModalState) viewModel(t Theme, w int) string {
 			b.WriteByte('\n')
 		}
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter terapkan │ Esc tutup"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter terapkan │ Esc tutup", w)))
 	return b.String()
 }
 
@@ -526,7 +621,17 @@ func (m *ModalState) viewResume(t Theme, w int) string {
 			if s.ToolID != "" {
 				toolTag = "[" + s.ToolID + "] "
 			}
-			line := fmt.Sprintf("%s%-30s  %s", toolTag, truncateStr(title, 30), truncateStr(s.CWD, w-42))
+			titleW := 30
+			if w < 46 {
+				titleW = maxInt(8, w-12)
+			}
+			cwdW := maxInt(0, w-titleW-12)
+			var line string
+			if cwdW < 6 {
+				line = truncateStr(fmt.Sprintf("%s%s", toolTag, title), w)
+			} else {
+				line = truncateStr(fmt.Sprintf("%s%-*s  %s", toolTag, titleW, truncateStr(title, titleW), truncateStr(s.CWD, cwdW)), w)
+			}
 			if i == m.SelIdx {
 				b.WriteString(t.PopupSel.Width(w).Render(line))
 			} else {
@@ -535,7 +640,7 @@ func (m *ModalState) viewResume(t Theme, w int) string {
 			b.WriteByte('\n')
 		}
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter muat sesi │ Esc tutup"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter muat sesi │ Esc tutup", w)))
 	return b.String()
 }
 
@@ -548,7 +653,7 @@ func (m *ModalState) viewTheme(t Theme, w int) string {
 		if name == t.Name {
 			mark = "* "
 		}
-		line := mark + name
+		line := truncateStr(mark+name, w)
 		if i == m.SelIdx {
 			b.WriteString(t.PopupSel.Width(w).Render(line))
 		} else {
@@ -556,25 +661,35 @@ func (m *ModalState) viewTheme(t Theme, w int) string {
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + t.DimText.Render("↑/↓ + Enter simpan │ Esc tutup"))
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ + Enter simpan │ Esc tutup", w)))
 	return b.String()
 }
 
 func (m *ModalState) viewHelp(t Theme, w int) string {
 	var b strings.Builder
-	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(t.Accent).Render("OWL-AGENT Commands & Shortcuts"))
+	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(t.Accent).Render(truncateStr("OWL-AGENT Commands & Shortcuts", w)))
 	b.WriteString("\n\n")
 	for _, e := range m.HelpItems {
-		b.WriteString(fmt.Sprintf("  /%-14s [%-5s] %s\n", e.Name, e.SourceBadge(), truncateStr(e.Description, w-28)))
+		var line string
+		if w < 44 {
+			line = truncateStr(fmt.Sprintf("  /%s %s", e.Name, e.Description), w)
+		} else {
+			line = truncateStr(fmt.Sprintf("  /%-14s [%-5s] %s", e.Name, e.SourceBadge(), e.Description), w)
+		}
+		b.WriteString(line + "\n")
 	}
 	b.WriteString("\n" + t.ProcessLabel.Render("Shortcuts:") + "\n")
-	b.WriteString("  Shift+Tab    Ganti mode (default / accept-edits / plan / auto)\n")
-	b.WriteString("  @file        Tag file/folder ke prompt\n")
-	b.WriteString("  Ctrl+V       Paste gambar / teks dari clipboard\n")
-	b.WriteString("  Ctrl+X       Hapus lampiran gambar\n")
-	b.WriteString("  Ctrl+Y       Salin jawaban terakhir (/copy)\n")
-	b.WriteString("  Wheel/PgUp   Scroll riwayat chat (mouse drag bebas untuk copy teks)\n")
-	b.WriteString("\n" + t.DimText.Render("Tip: gunakan /local:<cmd> atau /agent:<cmd> saat nama bentrok. Esc tutup."))
+	for _, sc := range []string{
+		"  Shift+Tab    Ganti mode (default/edit/plan/auto)",
+		"  @file        Tag file/folder ke prompt",
+		"  Ctrl+V       Paste gambar / teks dari clipboard",
+		"  Ctrl+X       Hapus lampiran gambar",
+		"  Ctrl+Y       Salin jawaban terakhir (/copy)",
+		"  Wheel/PgUp   Scroll riwayat chat",
+	} {
+		b.WriteString(truncateStr(sc, w) + "\n")
+	}
+	b.WriteString("\n" + t.DimText.Render(truncateStr("Tip: /local:<cmd> atau /agent:<cmd> saat bentrok. Esc tutup.", w)))
 	return b.String()
 }
 
@@ -847,4 +962,120 @@ func formatResetTimePtr(ts *time.Time) string {
 		return fmt.Sprintf("(reset %dd %dh)", d, h)
 	}
 	return fmt.Sprintf("(reset %dh %dm)", h, m)
+}
+
+func (m *ModalState) viewNineRouter(t Theme, w int) string {
+	var b strings.Builder
+	snap := m.NineRouter
+	if snap.Port <= 0 {
+		snap.Port = ninerouter.DefaultPort
+	}
+	if snap.ServerURL == "" {
+		snap.ServerURL = fmt.Sprintf("http://localhost:%d", snap.Port)
+	}
+
+	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(t.Accent).Render(truncateStr("9Router Gateway (/9router)", w)))
+	b.WriteString("\n\n")
+
+	// Top section: status notification + Activate / Deactivate button.
+	var statusLine, btnLabel string
+	switch snap.Status {
+	case ninerouter.StatusActive:
+		verSuffix := ""
+		if snap.Version != "" {
+			verSuffix = " · v" + snap.Version
+		}
+		statusLine = t.ProcessDone.Render(fmt.Sprintf("● Active — Running at %s%s", snap.ServerURL, verSuffix))
+		btnLabel = "[ Deactivate 9Router ]"
+	case ninerouter.StatusStarting:
+		statusLine = t.ProcessPending.Render(fmt.Sprintf("◐ Starting — Launching 9Router on port %d...", snap.Port))
+		btnLabel = "[ Deactivate 9Router ]"
+	default:
+		statusLine = t.DimText.Render(fmt.Sprintf("○ Inactive — 9Router is stopped (port %d)", snap.Port))
+		btnLabel = "[ Activate 9Router ]"
+	}
+	b.WriteString(ansi.Truncate(statusLine, w, "...") + "\n")
+
+	btnText := truncateStr("  "+btnLabel, w)
+	if m.SelIdx == 0 {
+		b.WriteString(t.PopupSel.Width(w).Render(btnText))
+	} else {
+		b.WriteString(btnText)
+	}
+	b.WriteByte('\n')
+
+	if m.NineRouterNotice != "" {
+		b.WriteString(lipgloss.NewStyle().Foreground(t.Warning).Render(truncateStr("• "+m.NineRouterNotice, w)) + "\n")
+	}
+	if snap.Err != "" {
+		b.WriteString(t.ProcessFail.Render(truncateStr("✗ "+snap.Err, w)) + "\n")
+	}
+
+	// Clear divider separating top Activate/Deactivate control from terminal output below.
+	b.WriteString(t.Divider.Render(strings.Repeat("─", w)) + "\n")
+
+	switch snap.Status {
+	case ninerouter.StatusActive:
+		bannerW := 40
+		if w < bannerW {
+			bannerW = w
+		}
+		rule := strings.Repeat("=", bannerW)
+		verTitle := "Choose Interface"
+		if snap.Version != "" {
+			verTitle = fmt.Sprintf("Choose Interface (v%s)", snap.Version)
+		}
+		b.WriteString(lipgloss.NewStyle().Foreground(t.Warning).Render(rule) + "\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(t.Warning).Render(truncateStr("  "+verTitle, w)) + "\n")
+		b.WriteString(ansi.Truncate("  🚀 Server: "+t.ProcessDone.Render(snap.ServerURL), w, "...") + "\n")
+		b.WriteString(lipgloss.NewStyle().Foreground(t.Warning).Render(rule) + "\n\n")
+
+		items := snap.MenuItems()
+		for i, it := range items {
+			rowIdx := i + 1
+			if m.SelIdx == rowIdx {
+				line := fmt.Sprintf(" ★ %s", it.Label)
+				b.WriteString(t.PopupSel.Width(w).Render(truncateStr(line, w)))
+			} else {
+				line := fmt.Sprintf("  ☆ %s", it.Label)
+				b.WriteString(truncateStr(line, w))
+			}
+			b.WriteByte('\n')
+		}
+
+	case ninerouter.StatusStarting:
+		b.WriteString("Starting 9Router server...\n")
+		if len(snap.Logs) > 0 {
+			b.WriteByte('\n')
+			start := len(snap.Logs) - 5
+			if start < 0 {
+				start = 0
+			}
+			for _, l := range snap.Logs[start:] {
+				b.WriteString("  " + t.DimText.Render(truncateStr(l, w-2)) + "\n")
+			}
+		}
+
+	default:
+		if !snap.Installed {
+			b.WriteString(t.ProcessFail.Render(truncateStr("9router CLI not found in PATH.", w)) + "\n")
+			b.WriteString(t.DimText.Render(truncateStr("Install: npm i -g 9router", w)) + "\n")
+		} else {
+			b.WriteString(t.DimText.Render(truncateStr("9Router is inactive. Select Activate above to start.", w)) + "\n")
+		}
+		if len(snap.Logs) > 0 {
+			b.WriteByte('\n')
+			b.WriteString(t.DimText.Render(truncateStr("Last terminal output:", w)) + "\n")
+			start := len(snap.Logs) - 3
+			if start < 0 {
+				start = 0
+			}
+			for _, l := range snap.Logs[start:] {
+				b.WriteString("  " + t.DimText.Render(truncateStr(l, maxInt(6, w-2))) + "\n")
+			}
+		}
+	}
+
+	b.WriteString("\n" + t.DimText.Render(truncateStr("↑/↓ navigate · Enter select · r refresh · Esc close", w)))
+	return b.String()
 }

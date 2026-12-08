@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"owl-agent/internal/backend"
 	"owl-agent/internal/detect"
@@ -165,10 +166,14 @@ type HeaderState struct {
 	Mode          string
 	Title         string
 	CWD           string
-	ContextUsed   int
-	ContextSize   int
-	Tokens        *backend.TokenUsage
-	AgentCmdCount int
+	ContextUsed      int
+	ContextSize      int
+	Tokens           *backend.TokenUsage
+	SessionTokensIn  int
+	SessionTokensOut int
+	NineRouterStatus string
+	NineRouterPort   int
+	AgentCmdCount    int
 	LocalCmdCount int
 	RulesCount    int
 	RulesTotal    int
@@ -183,18 +188,28 @@ type HeaderState struct {
 	ToolStatuses  []detect.ToolStatus
 }
 
-func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
-	cardW := width - 4
+func responsiveCardMetrics(width int) (cardW, padH, innerW int) {
+	padH = 2
+	cardW = width - 4
+	if width < 36 {
+		padH = 1
+		cardW = width - 4
+	}
 	if cardW > 96 {
 		cardW = 96
 	}
-	if cardW < 36 {
-		cardW = 36
+	if cardW < 12 {
+		cardW = 12
 	}
-	innerW := cardW - 6
-	if innerW < 24 {
-		innerW = 24
+	innerW = cardW - (padH * 2)
+	if innerW < 8 {
+		innerW = 8
 	}
+	return cardW, padH, innerW
+}
+
+func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
+	cardW, padH, innerW := responsiveCardMetrics(width)
 
 	toolLabel := h.ToolName
 	if toolLabel == "" {
@@ -214,15 +229,7 @@ func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
 	} else if h.ThoughtLevel != "" {
 		modelText += " (" + h.ThoughtLevel + ")"
 	}
-	modeText := h.Mode
-	if modeText == "" {
-		modeText = "default"
-	}
-	ctxText := "0%"
-	if h.ContextSize > 0 {
-		pct := (h.ContextUsed * 100) / h.ContextSize
-		ctxText = fmt.Sprintf("%dk/%dk (%d%%)", h.ContextUsed/1000, h.ContextSize/1000, pct)
-	}
+	_ = modelText
 	cwdText := shortenHome(h.CWD)
 	if cwdText == "" {
 		cwdText = "~"
@@ -242,39 +249,26 @@ func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
 		subtitleParts = append(subtitleParts, t.DimText.Render("· "+tl))
 	}
 	subtitleParts = append(subtitleParts, t.DimText.Render("· "+truncateStr(cwdText, 32)))
-	subtitleLine := strings.Join(subtitleParts, " ")
+	subtitleLine := ansi.Truncate(strings.Join(subtitleParts, " "), innerW, "...")
 
 	rule := t.Divider.Render(strings.Repeat("─", innerW))
 
-	localCmds := h.LocalCmdCount
-	if localCmds == 0 {
-		localCmds = 11
+	valMax := innerW - 11
+	if innerW >= 70 && innerW < 90 {
+		valMax = innerW - 26 - 11
 	}
-	rulesText := "0 file (all-md)"
-	switch {
-	case !h.RulesEnabled || h.RulesMode == "off":
-		rulesText = fmt.Sprintf("off (0/%d file)", h.RulesTotal)
-	case h.RulesMode == "selected":
-		rulesText = fmt.Sprintf("%d/%d aktif (pilih)", h.RulesCount, h.RulesTotal)
-	case h.RulesTotal > 0:
-		rulesText = fmt.Sprintf("%d/%d aktif (all-aktif)", h.RulesCount, h.RulesTotal)
+	if valMax < 6 {
+		valMax = 6
 	}
+
+	tokensText := formatBannerTokens(h)
+	nineRouterText := ansi.Truncate(formatBannerNineRouter(t, h), valMax, "...")
+
 	sessionBlock := strings.Join([]string{
 		t.ProcessLabel.Render("Session"),
-		fmt.Sprintf("  Tool    %s", truncateStr(toolLabel, 30)),
-		fmt.Sprintf("  Model   %s", truncateStr(modelText, 30)),
-		fmt.Sprintf("  Mode    %s  ·  Ctx %s", modeText, ctxText),
-		fmt.Sprintf("  Skills  %d agent cmds  ·  %d local cmds", h.AgentCmdCount, localCmds),
-		fmt.Sprintf("  Rules   %s", truncateStr(rulesText, 30)),
-	}, "\n")
-
-	shortcutBlock := strings.Join([]string{
-		t.ProcessLabel.Render("Shortcuts"),
-		"  Shift+Tab Ganti mode (default/edit/plan/auto)",
-		"  @file     Tag file/folder ke prompt",
-		"  Ctrl+V    Paste gambar / teks dari clipboard",
-		"  Ctrl+Y    Salin jawaban terakhir (/copy)",
-		"  /all-md   Kelola skill .md · /ai-tool · /model · /help",
+		"  Tool     " + truncateStr(toolLabel, valMax),
+		"  Tokens   " + truncateStr(tokensText, valMax),
+		"  9Router  " + nineRouterText,
 	}, "\n")
 
 	var body string
@@ -283,24 +277,23 @@ func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
 		owlCol := lipgloss.NewStyle().Width(27).PaddingRight(3).Render(owl)
 		titleCol := renderBigWordmark(t) + "\n\n" + subtitleLine
 		hero := lipgloss.JoinHorizontal(lipgloss.Center, owlCol, titleCol)
-		leftCol := lipgloss.NewStyle().Width(38).PaddingRight(2).Render(sessionBlock)
-		rightCol := lipgloss.NewStyle().Width(innerW - 40).Render(shortcutBlock)
-		infoBody := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, rightCol)
-		body = strings.Join([]string{hero, rule, infoBody}, "\n")
+		body = strings.Join([]string{hero, rule, sessionBlock}, "\n")
 	case innerW >= 70:
 		owlCol := lipgloss.NewStyle().Width(26).PaddingRight(2).Render(owl)
-		infoCol := lipgloss.NewStyle().Width(innerW - 26).Render(sessionBlock + "\n\n" + shortcutBlock)
+		infoCol := lipgloss.NewStyle().Width(innerW - 26).Render(sessionBlock)
 		bottom := lipgloss.JoinHorizontal(lipgloss.Top, owlCol, infoCol)
 		body = strings.Join([]string{renderBigWordmark(t), "", subtitleLine, rule, bottom}, "\n")
 	case innerW >= 63:
-		body = strings.Join([]string{renderBigWordmark(t), "", subtitleLine, rule, owl, "", sessionBlock, "", shortcutBlock}, "\n")
+		body = strings.Join([]string{renderBigWordmark(t), "", subtitleLine, rule, owl, "", sessionBlock}, "\n")
+	case innerW >= 26:
+		body = strings.Join([]string{owl, "", subtitleLine, rule, sessionBlock}, "\n")
 	default:
-		body = strings.Join([]string{owl, "", subtitleLine, rule, sessionBlock, "", shortcutBlock}, "\n")
+		body = strings.Join([]string{subtitleLine, rule, sessionBlock}, "\n")
 	}
 
 	cardStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		Padding(0, 2).
+		Padding(0, padH).
 		Width(cardW)
 	if !t.NoColor {
 		cardStyle = cardStyle.BorderForeground(t.Border)
@@ -309,45 +302,98 @@ func renderWelcomeBanner(t Theme, width int, h HeaderState) string {
 	return cardStyle.Render(body)
 }
 
+func formatBannerTokens(h HeaderState) string {
+	hasTok := h.SessionTokensIn > 0 || h.SessionTokensOut > 0 ||
+		(h.Tokens != nil && h.Tokens.Input != nil && h.Tokens.Output != nil)
+	inTok, outTok := h.SessionTokensIn, h.SessionTokensOut
+	if inTok == 0 && outTok == 0 && h.Tokens != nil && h.Tokens.Input != nil && h.Tokens.Output != nil {
+		inTok = *h.Tokens.Input
+		outTok = *h.Tokens.Output
+	}
+	var tokPart string
+	if hasTok {
+		tokPart = fmt.Sprintf("in %s / out %s", formatTokenCount(inTok), formatTokenCount(outTok))
+	}
+	var ctxPart string
+	if h.ContextSize > 0 {
+		pct := (h.ContextUsed * 100) / h.ContextSize
+		ctxPart = fmt.Sprintf("Ctx %dk/%dk (%d%%)", h.ContextUsed/1000, h.ContextSize/1000, pct)
+	}
+	switch {
+	case tokPart != "" && ctxPart != "":
+		return fmt.Sprintf("%s (%d%%)", tokPart, (h.ContextUsed*100)/h.ContextSize)
+	case tokPart != "":
+		return tokPart
+	case ctxPart != "":
+		return ctxPart
+	default:
+		return "-"
+	}
+}
+
+func formatTokenCount(n int) string {
+	if n >= 1_000_000_000 {
+		return formatScaledToken(float64(n)/1_000_000_000, "B")
+	}
+	if n >= 1_000_000 {
+		return formatScaledToken(float64(n)/1_000_000, "M")
+	}
+	if n >= 1_000 {
+		return formatScaledToken(float64(n)/1_000, "K")
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatScaledToken(v float64, suffix string) string {
+	s := fmt.Sprintf("%.1f", v)
+	s = strings.TrimSuffix(s, ".0")
+	return s + suffix
+}
+
+func formatBannerNineRouter(t Theme, h HeaderState) string {
+	port := h.NineRouterPort
+	if port <= 0 {
+		port = 20128
+	}
+	switch h.NineRouterStatus {
+	case "active":
+		return t.ProcessDone.Render(fmt.Sprintf("● Active (:%d)", port))
+	case "starting":
+		return t.ProcessPending.Render(fmt.Sprintf("◐ Starting (:%d)", port))
+	default:
+		return t.DimText.Render("○ Inactive")
+	}
+}
+
 func renderManualInstallBanner(t Theme, width int, h HeaderState) string {
-	cardW := width - 4
-	if cardW > 96 {
-		cardW = 96
-	}
-	if cardW < 36 {
-		cardW = 36
-	}
-	innerW := cardW - 6
-	if innerW < 24 {
-		innerW = 24
-	}
+	cardW, padH, innerW := responsiveCardMetrics(width)
 
 	owl := renderOwlPixelArt(t)
-	title := t.LogoStyle.Render("OWL-AGENT") + " " + t.DimText.Render("v"+h.Version+" · Setup Required")
+	title := ansi.Truncate(t.LogoStyle.Render("OWL-AGENT")+" "+t.DimText.Render("v"+h.Version+" · Setup Required"), innerW, "...")
 	rule := t.Divider.Render(strings.Repeat("─", innerW))
 
 	var lines []string
-	lines = append(lines, t.ProcessLabel.Render("Tidak ada AI CLI yang siap dipakai."))
-	lines = append(lines, t.DimText.Render("Pasang atau login salah satu CLI di bawah ini secara manual:"))
+	lines = append(lines, truncateStr("Tidak ada AI CLI yang siap dipakai.", innerW))
+	lines = append(lines, t.DimText.Render(truncateStr("Pasang atau login salah satu CLI:", innerW)))
 	lines = append(lines, "")
 	for _, st := range h.ToolStatuses {
 		switch st.Status {
 		case detect.StatusUnauthenticated:
-			lines = append(lines, fmt.Sprintf("  ! %-16s belum login", st.Name))
+			lines = append(lines, truncateStr(fmt.Sprintf("  ! %-14s belum login", st.Name), innerW))
 			if st.AuthHint != "" {
-				lines = append(lines, "    "+t.DimText.Render("→ "+st.AuthHint))
+				lines = append(lines, "    "+t.DimText.Render(truncateStr("→ "+st.AuthHint, maxInt(6, innerW-4))))
 			}
 		case detect.StatusTimeout:
-			lines = append(lines, fmt.Sprintf("  ⏱ %-16s timeout", st.Name))
+			lines = append(lines, truncateStr(fmt.Sprintf("  ⏱ %-14s timeout", st.Name), innerW))
 		default:
-			lines = append(lines, fmt.Sprintf("  ✗ %-16s belum terpasang", st.Name))
+			lines = append(lines, truncateStr(fmt.Sprintf("  ✗ %-14s belum terpasang", st.Name), innerW))
 			if st.InstallHint != "" {
-				lines = append(lines, "    "+t.DimText.Render("→ "+st.InstallHint))
+				lines = append(lines, "    "+t.DimText.Render(truncateStr("→ "+st.InstallHint, maxInt(6, innerW-4))))
 			}
 		}
 	}
 	lines = append(lines, "")
-	lines = append(lines, t.DimText.Render("Command aktif: /ai-tool (refresh) · /help · /exit"))
+	lines = append(lines, t.DimText.Render(truncateStr("Command: /ai-tool · /help · /exit", innerW)))
 	info := strings.Join(lines, "\n")
 
 	var body string
@@ -358,13 +404,15 @@ func renderManualInstallBanner(t Theme, width int, h HeaderState) string {
 		body = strings.Join([]string{hero, rule, info}, "\n")
 	} else if innerW >= 63 {
 		body = strings.Join([]string{renderBigWordmark(t), "", title, rule, info}, "\n")
-	} else {
+	} else if innerW >= 26 {
 		body = strings.Join([]string{owl, "", title, rule, info}, "\n")
+	} else {
+		body = strings.Join([]string{title, rule, info}, "\n")
 	}
 
 	cardStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
-		Padding(0, 2).
+		Padding(0, padH).
 		Width(cardW)
 	if !t.NoColor {
 		cardStyle = cardStyle.BorderForeground(t.Border)
@@ -422,7 +470,7 @@ func renderFooter(t Theme, width int, h HeaderState, scrolledUp bool, scrollPct 
 		parts = append(parts, fmt.Sprintf("ctx %d%%", pct))
 	}
 	if h.Tokens != nil && h.Tokens.Input != nil && h.Tokens.Output != nil {
-		parts = append(parts, fmt.Sprintf("in/out %d/%d", *h.Tokens.Input, *h.Tokens.Output))
+		parts = append(parts, fmt.Sprintf("in/out %s/%s", formatTokenCount(*h.Tokens.Input), formatTokenCount(*h.Tokens.Output)))
 	}
 	if h.DebugPath != "" {
 		parts = append(parts, "debug:on")
@@ -447,11 +495,11 @@ func renderFooter(t Theme, width int, h HeaderState, scrolledUp bool, scrollPct 
 	}
 
 	remW := width - lipgloss.Width(badge) - 4
-	if remW <= 0 {
-		return "  " + badge
+	if remW <= 3 {
+		return ansi.Truncate("  "+badge, maxInt(1, width), "")
 	}
-	rest := t.FooterBar.Render(truncateStr("· "+strings.Join(parts, " · "), remW))
-	return "  " + badge + " " + rest
+	rest := t.FooterBar.Render(truncateStr("| "+strings.Join(parts, " | "), remW))
+	return ansi.Truncate("  "+badge+" "+rest, maxInt(1, width), "")
 }
 
 func shortenHome(p string) string {
