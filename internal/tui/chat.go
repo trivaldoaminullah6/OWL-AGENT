@@ -104,11 +104,11 @@ func (c *ChatModel) SetSpinnerFrame(frame string) {
 }
 
 func (c *ChatModel) SetSize(width, height int) {
-	if width < 20 {
-		width = 20
+	if width < 14 {
+		width = 14
 	}
-	if height < 4 {
-		height = 4
+	if height < 1 {
+		height = 1
 	}
 	if c.width == width && c.height == height {
 		return
@@ -117,7 +117,7 @@ func (c *ChatModel) SetSize(width, height int) {
 	c.height = height
 	c.vp.Width = width
 	c.vp.Height = height
-	c.mdCache.Configure(c.theme, maxInt(20, width-8))
+	c.mdCache.Configure(c.theme, maxInt(10, width-8))
 	c.refreshViewport(false)
 }
 
@@ -463,10 +463,7 @@ func groupIsFinal(group []chatEntry) bool {
 }
 
 func (c *ChatModel) renderEntries() string {
-	wrapWidth := c.width - 6
-	if wrapWidth < 20 {
-		wrapWidth = 20
-	}
+	wrapWidth := maxInt(10, c.width-6)
 
 	var b strings.Builder
 	if c.lastContentLen > 0 {
@@ -482,7 +479,8 @@ func (c *ChatModel) renderEntries() string {
 		b.WriteString(indentBlock(renderWelcomeBanner(c.theme, c.width, c.header), "  "))
 		if len(c.entries) == 0 {
 			b.WriteString("\n\n")
-			b.WriteString("  " + c.theme.DimText.Render("Ketik prompt di bawah atau '/' untuk daftar command."))
+			hint := ansi.Wordwrap("Ketik prompt di bawah atau '/' untuk daftar command.", maxInt(12, c.width-4), "")
+			b.WriteString(indentBlock(c.theme.DimText.Render(hint), "  "))
 			c.lastContentLen = b.Len()
 			return b.String()
 		}
@@ -549,10 +547,7 @@ func (c *ChatModel) renderEntries() string {
 			continue
 		}
 		if ep.Kind == entryUser && hasPrev {
-			divW := c.width - 6
-			if divW < 20 {
-				divW = 20
-			}
+			divW := maxInt(8, c.width-6)
 			b.WriteString("\n\n")
 			b.WriteString("  " + c.theme.Divider.Render(strings.Repeat("─", divW)))
 		}
@@ -583,17 +578,14 @@ func (c *ChatModel) renderSingleEntry(e chatEntry, wrapWidth int, hasPrev bool, 
 		}
 		return strings.Join(lines, "\n")
 	case entryError:
-		boxW := c.width - 4
-		if boxW < 24 {
-			boxW = 24
-		}
-		return indentBlock(c.theme.ErrBox.Width(boxW).Render("✗ Error: "+ansi.Wordwrap(e.Text, maxInt(16, boxW-6), "")), "  ")
+		boxW := maxInt(10, c.width-4)
+		return indentBlock(c.theme.ErrBox.Width(boxW).Render("✗ Error: "+ansi.Wordwrap(e.Text, maxInt(8, boxW-4), "")), "  ")
 	}
 	return ""
 }
 
 func (c *ChatModel) renderAssistantEntry(e chatEntry, wrapWidth int, showBadge bool) string {
-	bodyWrap := maxInt(20, wrapWidth-4)
+	bodyWrap := maxInt(10, wrapWidth-4)
 	var body string
 	if e.Streaming {
 		raw := strings.TrimLeft(e.Text, "\r\n")
@@ -632,13 +624,13 @@ func formatTurnFooter(dur time.Duration, tok *backend.TokenUsage) string {
 		parts = append(parts, formatShortDuration(dur))
 	}
 	if tok != nil && tok.Input != nil && tok.Output != nil {
-		parts = append(parts, fmt.Sprintf("%d/%d tok", *tok.Input, *tok.Output))
+		parts = append(parts, fmt.Sprintf("%s/%s tok", formatTokenCount(*tok.Input), formatTokenCount(*tok.Output)))
 	}
 	return strings.Join(parts, " · ")
 }
 
 func (c *ChatModel) renderProcessGroup(group []chatEntry, wrapWidth int) string {
-	innerWrap := maxInt(20, wrapWidth-6)
+	innerWrap := maxInt(10, wrapWidth-6)
 	var stepBlocks []string
 	active := false
 	var minStart, maxEnd time.Time

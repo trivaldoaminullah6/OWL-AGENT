@@ -26,7 +26,8 @@ import (
 	"owl-agent/internal/tui"
 )
 
-const version = "0.1.0"
+var version = "dev"
+
 const minAgyVersion = "1.5.25"
 
 type stringSliceFlag []string
@@ -52,9 +53,10 @@ type cliOptions struct {
 	model      string
 	agent      string
 	mode       string
-	rulesDir   string
-	noMemory   bool
-	sandbox    bool
+	rulesDir       string
+	noDefaultRules bool
+	noMemory       bool
+	sandbox        bool
 }
 
 func main() {
@@ -78,6 +80,7 @@ func main() {
 	flag.StringVar(&opts.agent, "agent", "", "Agent name passed to agy acp")
 	flag.StringVar(&opts.mode, "mode", "", "Initial execution mode (default|accept-edits|auto|plan)")
 	flag.StringVar(&opts.rulesDir, "rules-dir", "", "Directory containing all-md AI rule/skill markdown files")
+	flag.BoolVar(&opts.noDefaultRules, "no-default-rules", false, "Disable built-in embedded default all-md rules")
 	flag.BoolVar(&opts.noMemory, "no-memory", false, "Disable cross-tool switch memory for this session")
 	flag.BoolVar(&opts.sandbox, "sandbox", false, "Run agy acp with --sandbox")
 	registerDebugFlags()
@@ -122,6 +125,14 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = logger.Close() }()
+
+	if args := flag.Args(); len(args) > 0 && args[0] == "rules" {
+		if err := runRulesCmd(args[1:], opts, cfg, cwd); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if opts.plain {
 		agyPath, err := config.ResolveAgyPath(opts.agyPath, cfg)
@@ -248,6 +259,7 @@ func runTUI(opts cliOptions, cfg config.Config, cwd string, logger *debuglog.Log
 		InitialMode:      opts.mode,
 		PreferredTool:    config.ResolveTool(opts.tool, cfg),
 		RulesDir:         config.ResolveRulesDir(opts.rulesDir, cfg),
+		NoDefaultRules:   opts.noDefaultRules,
 		MemoryConfig:     memCfg,
 		Version:          version,
 		CWD:              cwd,
@@ -347,7 +359,11 @@ func runPlain(opts cliOptions, cfg config.Config, agyPath, cwd, promptText strin
 		}
 	}()
 
-	kb := knowledge.Load(cwd, config.ResolveRulesDir(opts.rulesDir, cfg))
+	kb := knowledge.LoadWithOptions(knowledge.LoadOptions{
+		CWD:            cwd,
+		ExplicitDir:    config.ResolveRulesDir(opts.rulesDir, cfg),
+		NoDefaultRules: opts.noDefaultRules,
+	})
 	kb = kb.FilterActive(cfg.General.AllMDMode, cfg.General.AllMDSelected)
 	finalPrompt := backend.FormatPromptText(kb.PromptBlock(), promptText)
 
@@ -460,4 +476,65 @@ func compareSemver(a, b string) int {
 		}
 	}
 	return 0
+}
+
+func runRulesCmd(args []string, opts cliOptions, cfg config.Config, cwd string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: owl rules <list|init>")
+	}
+	sub := args[0]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("rules list", flag.ContinueOnError)
+		noDef := fs.Bool("no-default-rules", opts.noDefaultRules, "Disable built-in embedded default all-md rules")
+		rDir := fs.String("rules-dir", opts.rulesDir, "Custom rules directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		bundle := knowledge.LoadWithOptions(knowledge.LoadOptions{
+			CWD:            cwd,
+			ExplicitDir:    config.ResolveRulesDir(*rDir, cfg),
+			NoDefaultRules: *noDef,
+		})
+		fmt.Printf("Layers (%d):\n", len(bundle.Dirs))
+		for _, d := range bundle.Dirs {
+			fmt.Printf("  - %s\n", d)
+		}
+		fmt.Printf("\nRules (%d):\n", len(bundle.Docs))
+		if len(bundle.Docs) == 0 {
+			fmt.Println("  (none)")
+			return nil
+		}
+		for _, doc := range bundle.Docs {
+			fmt.Printf("  - %-28s [%s] %s (%d B)\n", doc.RelPath, doc.SourceDir, doc.Title, doc.Bytes)
+		}
+		return nil
+
+	case "init":
+		fs := flag.NewFlagSet("rules init", flag.ContinueOnError)
+		force := fs.Bool("force", false, "Overwrite existing files in target directory")
+		dir := fs.String("dir", "", "Target directory (default: ~/.config/owl/all-md)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		target := strings.TrimSpace(*dir)
+		if target == "" {
+			target = knowledge.DefaultRulesDir()
+		}
+		created, skipped, err := knowledge.InitDefaultRules(target, *force)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Target: %s\n", target)
+		for _, p := range created {
+			fmt.Printf("  created: %s\n", p)
+		}
+		for _, p := range skipped {
+			fmt.Printf("  skipped (exists): %s\n", p)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown rules subcommand %q (expected: list, init)", sub)
+	}
 }

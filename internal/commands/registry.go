@@ -50,6 +50,7 @@ func NewRegistry() *Registry {
 			{Name: "copy", Description: "Copy last assistant response to clipboard", Source: SourceLocal},
 			{Name: "all-md", Description: "Kelola all-md: import, hapus, all-aktif / pilih skill (alias: /rules, /skills)", Source: SourceLocal},
 			{Name: "memory", Description: "Kelola memori switch /ai-tool (preview, pin, goal, clear, compact)", Source: SourceLocal},
+			{Name: "9router", Description: "Manage 9Router gateway (activate/deactivate & interface)", Source: SourceLocal},
 			{Name: "help", Description: "Show local and agent slash commands", Source: SourceLocal},
 			{Name: "debug", Description: "Show active debug log path", Source: SourceLocal},
 			{Name: "exit", Description: "Exit owl-agent cleanly (alias: /quit)", Source: SourceLocal},

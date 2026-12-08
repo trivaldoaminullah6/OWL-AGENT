@@ -1,0 +1,70 @@
+name: Installer Test
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint install.sh
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck dash
+          shellcheck -s sh install.sh
+          dash -n install.sh
+
+  test-ubuntu:
+    needs: lint
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install, verify, re-run idempotency, uninstall
+        run: |
+          HOME_TEST="$(mktemp -d)"
+          HOME="$HOME_TEST" SHELL=/bin/bash sh install.sh
+          "$HOME_TEST/.local/bin/owl" --version
+          (cd /tmp && "$HOME_TEST/.local/bin/owl" rules list | grep -q "embedded")
+          HOME="$HOME_TEST" SHELL=/bin/bash sh install.sh
+          count=$(grep -c ">>> owl installer >>>" "$HOME_TEST/.bashrc")
+          [ "$count" -eq 1 ]
+          HOME="$HOME_TEST" SHELL=/bin/bash sh install.sh --uninstall
+          [ ! -e "$HOME_TEST/.local/bin/owl" ]
+          ! grep -q ">>> owl installer >>>" "$HOME_TEST/.bashrc"
+
+  test-alpine:
+    needs: lint
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    container:
+      image: alpine:3.20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install with busybox sh + wget (no curl)
+        run: |
+          apk add --no-cache ca-certificates
+          HOME_TEST="$(mktemp -d)"
+          HOME="$HOME_TEST" SHELL=/bin/sh sh install.sh
+          "$HOME_TEST/.local/bin/owl" --version
+          (cd /tmp && "$HOME_TEST/.local/bin/owl" rules list | grep -q "embedded")
+          HOME="$HOME_TEST" SHELL=/bin/sh sh install.sh --uninstall
+          [ ! -e "$HOME_TEST/.local/bin/owl" ]
+
+  test-macos:
+    needs: lint
+    runs-on: macos-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install on macOS zsh + shasum
+        run: |
+          HOME_TEST="$(mktemp -d)"
+          HOME="$HOME_TEST" SHELL=/bin/zsh sh install.sh
+          "$HOME_TEST/.local/bin/owl" --version
+          (cd /tmp && "$HOME_TEST/.local/bin/owl" rules list | grep -q "embedded")
+          HOME="$HOME_TEST" SHELL=/bin/zsh sh install.sh --uninstall
+          [ ! -e "$HOME_TEST/.local/bin/owl" ]

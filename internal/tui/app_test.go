@@ -17,6 +17,7 @@ import (
 	"owl-agent/internal/config"
 	"owl-agent/internal/detect"
 	"owl-agent/internal/memory"
+	"owl-agent/internal/ninerouter"
 )
 
 func newTestModel(b *mock.Mock) Model {
@@ -43,6 +44,10 @@ func newTestModel(b *mock.Mock) Model {
 		InitialSession: &st,
 	})
 	m.saveConfigFn = func(string, config.Config) error { return nil }
+	m.nineRouter = ninerouter.NewIsolatedManager(
+		func(string) (string, error) { return "/usr/local/bin/9router", nil },
+		func(int) bool { return false },
+	)
 	return m
 }
 
@@ -1268,5 +1273,219 @@ func TestCrossToolSwitchMemoryFullAndDelta(t *testing.T) {
 
 	if _, err := os.Stat(persistDir); !os.IsNotExist(err) {
 		t.Fatalf("expected 0 persist files when PersistOnExit=false")
+	}
+}
+
+func TestNineRouterModalInactiveAndActive(t *testing.T) {
+	b := mock.New()
+	m := newTestModel(b)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 34})
+
+	// Open /9router in inactive state (simulated snapshot)
+	for _, r := range "/9" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if m.input.popupMode != popupSlash || len(m.input.suggestions) == 0 || m.input.suggestions[0].Name != "9router" {
+		t.Fatalf("expected /9 autocomplete to suggest 9router, got mode=%v suggestions=%+v", m.input.popupMode, m.input.suggestions)
+	}
+	m.input.Reset()
+
+	m.dispatchSubmit(submitAction{Submitted: true, Text: "/9router"})
+	if m.modal.Kind != modalNineRouter {
+		t.Fatalf("expected modalNineRouter, got %v", m.modal.Kind)
+	}
+	m.modal.NineRouter = ninerouter.Snapshot{
+		Installed: true,
+		Status:    ninerouter.StatusInactive,
+		Port:      20128,
+		Version:   "0.5.119",
+		ServerURL: "http://localhost:20128",
+	}
+	viewInactive := m.View()
+	if !strings.Contains(viewInactive, "Activate 9Router") || !strings.Contains(viewInactive, "────") {
+		t.Fatalf("expected Activate button and divider line in inactive view:\n%s", viewInactive)
+	}
+
+	// Transition to active state with update available
+	m.Update(NineRouterStateMsg{
+		Snapshot: ninerouter.Snapshot{
+			Installed:     true,
+			Status:        ninerouter.StatusActive,
+			Port:          20128,
+			Version:       "0.5.119",
+			LatestVersion: "0.5.128",
+			ServerURL:     "http://localhost:20128",
+			DashboardURL:  "http://localhost:20128/dashboard",
+			Logs:          []string{"🚀 9router v0.5.119", "Server: http://localhost:20128"},
+		},
+		Notice: "9Router activated.",
+	})
+	viewActive := m.View()
+	for _, want := range []string{
+		"Active",
+		"Deactivate 9Router",
+		"────",
+		"Choose Interface (v0.5.119)",
+		"http://localhost:20128",
+		"Update to v0.5.128 (current: v0.5.119)",
+		"Web UI (Open in Browser)",
+		"Terminal UI (Interactive CLI)",
+		"Hide to Tray (Background)",
+		"Exit",
+	} {
+		if !strings.Contains(viewActive, want) {
+			t.Fatalf("expected %q in active /9router view:\n%s", want, viewActive)
+		}
+	}
+	if strings.Contains(viewActive, "Terminal output:") {
+		t.Fatalf("did not expect Terminal output section in active /9router view:\n%s", viewActive)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	banner := m.View()
+	if !strings.Contains(banner, "● Active (:20128)") {
+		t.Fatalf("expected 9Router active status in welcome banner:\n%s", banner)
+	}
+
+	// Move down into Choose Interface menu -> Hide to Tray closes modal with system message
+	m.dispatchSubmit(submitAction{Submitted: true, Text: "/9router"})
+	m.modal.NineRouter = ninerouter.Snapshot{
+		Installed:     true,
+		Status:        ninerouter.StatusActive,
+		Port:          20128,
+		Version:       "0.5.119",
+		LatestVersion: "0.5.128",
+		ServerURL:     "http://localhost:20128",
+		DashboardURL:  "http://localhost:20128/dashboard",
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // Update
+	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // Web UI
+	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // Terminal UI
+	m.Update(tea.KeyMsg{Type: tea.KeyDown}) // Hide to Tray
+	if m.modal.SelIdx != 4 {
+		t.Fatalf("expected SelIdx=4 on Hide to Tray, got %d", m.modal.SelIdx)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.modal.Active() {
+		t.Fatal("expected Hide to Tray to close modal")
+	}
+}
+
+func TestWelcomeBannerShowsToolTokensNineRouter(t *testing.T) {
+	b := mock.New()
+	b.ToolID = "antigravity"
+	b.ToolName = "antigravity"
+	m := newTestModel(b)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 34})
+
+	in1, out1 := 1500, 300
+	ctxUsed, ctxSize := 17000, 1000000
+	m.Update(BackendEventMsg{Event: backend.TurnEnd{
+		StopReason: "end_turn",
+		Usage:      &backend.TokenUsage{Input: &in1, Output: &out1, ContextUsed: &ctxUsed, ContextSize: &ctxSize},
+	}})
+	view := m.View()
+	for _, want := range []string{"Tool", "antigravity", "Tokens", "in 1.5K / out 300 (1%)", "9Router", "○ Inactive", "| antigravity |", "in/out 1.5K/300"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in welcome banner:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "Shortcuts") {
+		t.Fatalf("did not expect Shortcuts section in welcome banner:\n%s", view)
+	}
+
+	b2 := mock.New()
+	b2.ToolID = "claude"
+	b2.ToolName = "claude-cli"
+	m.Update(BackendSwitchedMsg{Backend: b2, State: b2.State, ToolID: "claude"})
+	switchedView := m.View()
+	if !strings.Contains(switchedView, "claude-cli") {
+		t.Fatalf("expected switched tool claude-cli in welcome banner:\n%s", switchedView)
+	}
+}
+
+func TestExitStopsActiveNineRouter(t *testing.T) {
+	b := mock.New()
+	m := newTestModel(b)
+	calls := 0
+	m.nineRouter = ninerouter.NewIsolatedManager(
+		func(string) (string, error) { return "/usr/local/bin/9router", nil },
+		func(int) bool {
+			calls++
+			return calls <= 2
+		},
+	)
+	if snap := m.nineRouter.Probe(); snap.Status != ninerouter.StatusActive {
+		t.Fatalf("expected active before /exit, got %v", snap.Status)
+	}
+
+	cmd := m.dispatchSubmit(submitAction{Submitted: true, Text: "/exit"})
+	if cmd == nil {
+		t.Fatal("expected quit cmd from /exit")
+	}
+	msg := cmd()
+	if _, ok := msg.(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %T", msg)
+	}
+	if snap := m.nineRouter.Snapshot(); snap.Status != ninerouter.StatusInactive {
+		t.Fatalf("expected 9router inactive after /exit, got %v", snap.Status)
+	}
+}
+
+func TestResponsiveSmallAndLargeTerminal(t *testing.T) {
+	sizes := []struct {
+		w int
+		h int
+	}{
+		{32, 12},
+		{52, 18},
+		{76, 24},
+		{120, 36},
+	}
+
+	for _, sz := range sizes {
+		b := mock.New()
+		m := newTestModel(b)
+		m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+
+		assertFitsBounds := func(label, view string) {
+			t.Helper()
+			lines := strings.Split(view, "\n")
+			if len(lines) > sz.h {
+				t.Fatalf("%s at %dx%d overflowed height: got %d lines\n%s", label, sz.w, sz.h, len(lines), view)
+			}
+			for i, line := range lines {
+				if lw := lipgloss.Width(line); lw > sz.w {
+					t.Fatalf("%s at %dx%d line %d overflowed width: %d > %d (%q)", label, sz.w, sz.h, i, lw, sz.w, line)
+				}
+			}
+		}
+
+		// 1. Main view + banner
+		assertFitsBounds("banner", m.View())
+
+		// 2. Slash popup open
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+		assertFitsBounds("slash-popup", m.View())
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m.input.Reset()
+
+		// 3. /help modal
+		m.dispatchSubmit(submitAction{Submitted: true, Text: "/help"})
+		assertFitsBounds("modal-help", m.View())
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// 4. /9router active modal
+		m.dispatchSubmit(submitAction{Submitted: true, Text: "/9router"})
+		m.modal.NineRouter = ninerouter.Snapshot{
+			Installed:     true,
+			Status:        ninerouter.StatusActive,
+			Port:          20128,
+			Version:       "0.5.119",
+			LatestVersion: "0.5.128",
+			ServerURL:     "http://localhost:20128",
+			DashboardURL:  "http://localhost:20128/dashboard",
+		}
+		assertFitsBounds("modal-9router", m.View())
+		m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	}
 }
